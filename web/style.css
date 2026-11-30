@@ -236,6 +236,7 @@ footer { padding: 14px 20px; border-top: 1px solid var(--border); }
 .surge.on { background: var(--good-bg); border-color: var(--c-buy); }
 .surge-main b { margin-right: 8px; }
 .surge-z { color: var(--ink-2); cursor: help; font-variant-numeric: tabular-nums; }
+.surge-cur { white-space: nowrap; }
 .spark { margin-left: auto; display: block; }
 .spark-thr { stroke: var(--ink-3); stroke-dasharray: 3 3; stroke-width: 1; }
 .spark-line { fill: none; stroke: var(--accent); stroke-width: 1.5; }
