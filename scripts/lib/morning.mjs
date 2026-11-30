@@ -319,10 +319,28 @@ const monthAdd = (m, k) => {
   return `${Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}`;
 };
 
+// Месячные числа для всплеска. rows — покупки от MORNING.minVal, прошедшие гейты ({ fdate, cik }); foreign(r) — пометка иностранного
+// частного эмитента (lib/fpi.mjs) или null. Помеченные строки в счёт не идут: инсайдеры таких эмитентов подают формы 4 только с 2026 года
+// (закон HFIAA), в 36 прошлых месяцах, к которым меряется z, их нет, и с ними z завышен на 0,4–0,7 (разбор 30.11.2026: октябрь 2026 —
+// 0,69 с ними и 0,09 без них, 20 из 153 эмитентов). Эмитент со строками обоих видов в месяце считается.
+// -> { counts: Map(месяц -> число эмитентов), foreign: Map(месяц -> число эмитентов, не вошедших в счёт только из-за пометки) }
+export function breadthCounts(rows, foreign = () => null) {
+  const keep = new Map(), skip = new Map();
+  const add = (map, m, cik) => (map.get(m) ?? map.set(m, new Set()).get(m)).add(cik);
+  for (const r of rows) add(foreign(r) ? skip : keep, r.fdate.slice(0, 7), r.cik);
+  const only = new Map();
+  for (const [m, set] of skip) {
+    const n = [...set].filter(c => !keep.get(m)?.has(c)).length;
+    if (n) only.set(m, n);
+  }
+  return { counts: new Map([...keep].map(([m, set]) => [m, set.size])), foreign: only };
+}
+
 // counts — Map 'YYYY-MM' -> число эмитентов; partialFrom — месяц, начиная с которого данные
-// неполны (текущий). Возвращает { asOf, b, b3, z, mean, sd, surge, history } или null.
-export function breadth(counts, { partialFrom = null, p = BREADTH } = {}) {
-  const months = [...counts.keys()].sort();
+// неполны (текущий); foreign — Map 'YYYY-MM' -> число иностранных эмитентов вне счёта (поле f истории, breadthCounts).
+// Возвращает { asOf, b, b3, z, mean, sd, surge, history } или null.
+export function breadth(counts, { partialFrom = null, p = BREADTH, foreign = null } = {}) {
+  const months = [...new Set([...counts.keys(), ...(foreign?.keys() ?? [])])].sort();
   if (!months.length) return null;
   const all = [];
   for (let m = months[0]; m <= months.at(-1); m = monthAdd(m, 1)) all.push({ m, b: counts.get(m) ?? 0 });
@@ -349,6 +367,7 @@ export function breadth(counts, { partialFrom = null, p = BREADTH } = {}) {
     thr: p.zThr,
     history: all.slice(-p.keep).map(x => ({
       m: x.m, b: x.b, b3: x.b3, z: x.z === null ? null : rnd(x.z, 2),
+      ...(foreign?.get(x.m) ? { f: foreign.get(x.m) } : {}),
       ...(partialFrom && x.m >= partialFrom ? { p: 1 } : {}),
     })),
   };

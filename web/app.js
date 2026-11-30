@@ -460,11 +460,17 @@ function renderHealth() {
 
 // Плашка всплеска: z-оценка числа покупающих эмитентов за три месяца к 36 прошлым. Справка: проверка
 // не доказала, что правило «возврат в рынок» выигрывает у 837 (просадка хуже, Шарп не растёт), и панель
-// перевеса не обещает. Справа — z за 60 месяцев.
+// перевеса не обещает. Справа — z за 60 месяцев. Показан последний полный месяц; неполный текущий назван
+// рядом («ноябрь ещё идёт»), его число эмитентов — в подсказке.
 function renderSurge() {
   const b = state.stats?.breadth, box = $('#m-surge');
   if (!b) { box.innerHTML = ''; box.className = 'surge'; return; }
   box.className = 'surge' + (b.surge ? ' on' : '');
+  const cur = b.history.find(x => x.p), asOf = b.history.find(x => x.m === b.asOf);
+  const tip = 'Сумма месячных чисел разных эмитентов с покупками от $10 тыс., прошедшими гейты, за 3 месяца против её среднего за 36 прошлых месяцев. '
+    + `Берётся последний полный месяц${cur ? `; ${monthRu(cur.m)} — ${cur.b} эмитентов${b.through ? ' по ' + fmtDate(b.through) : ''}, войдёт после конца месяца` : ''}. `
+    + `Иностранные эмитенты не считаются: их инсайдеры подают формы только с 2026 года${asOf?.f ? ` (${monthRu(b.asOf)} — без ${asOf.f})` : ''}. `
+    + `Порог всплеска z ≥ ${b.thr}.`;
   const pts = b.history.filter(x => x.z !== null && !x.p);
   const W = 150, H = 26, lo = -3, hi = 5, n = pts.length;
   const X = i => (n > 1 ? (i / (n - 1)) * (W - 4) : 0) + 2, Y = z => H - 2 - ((Math.max(lo, Math.min(hi, z)) - lo) / (hi - lo)) * (H - 4);
@@ -473,8 +479,8 @@ function renderSurge() {
     + `<polyline points="${pts.map((x, i) => X(i).toFixed(1) + ',' + Y(x.z).toFixed(1)).join(' ')}" class="spark-line"/>`
     + `<circle cx="${X(n - 1).toFixed(1)}" cy="${Y(pts[n - 1].z).toFixed(1)}" r="2.5" class="spark-dot"/></svg>` : '';
   box.innerHTML = `<span class="surge-main"><b>Всплеск покупок: ${b.surge ? 'есть' : 'нет'}</b>`
-    + `<span class="surge-z" title="Число разных эмитентов с покупками от $10 тыс., прошедшими гейты, за 3 месяца против среднего за 36 прошлых месяцев. Порог всплеска z ≥ ${b.thr}.">`
-    + ` z = ${b.z === null ? '—' : b.z} · ${esc(monthRu(b.asOf))}</span></span>` + spark;
+    + `<span class="surge-z" title="${esc(tip)}">`
+    + ` z = ${b.z === null ? '—' : b.z} · ${esc(monthRu(b.asOf))}${cur ? `, <span class="surge-cur">${esc(monthRu(cur.m).split(' ')[0])} ещё идёт</span>` : ''}</span></span>` + spark;
 }
 
 // Время котировки — по Нью-Йорку, как и сама сессия

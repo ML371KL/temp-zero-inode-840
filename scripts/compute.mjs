@@ -23,7 +23,7 @@ import { applyGates, isPlanned, isNonCommon, DROP_LABELS, UNITS_TOL } from './li
 import { buildOwnerGroups, isPersonOwner, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection } from './lib/routine.mjs';
 import { readOpens, opensOf, nextTradingDay, OPENS_FROM } from './lib/opens.mjs';
-import { MORNING, BREADTH, HEALTH, buildDayFull, tradeResult, summarize, breadth, prevDays, signalHealth } from './lib/morning.mjs';
+import { MORNING, BREADTH, HEALTH, buildDayFull, tradeResult, summarize, breadth, breadthCounts, prevDays, signalHealth } from './lib/morning.mjs';
 import { listDayOf } from './lib/livecal.mjs';
 import { FPI, loadFpiRefs, fpiVerdict, tickersBeforeLaw, fpiStaleWarning } from './lib/fpi.mjs';
 import { buildIntradayRef } from './lib/intraday.mjs';
@@ -669,18 +669,26 @@ if (ONLY_MORNING) {
 }
 
 // ---------- Всплеск покупок ----------
-// Число разных эмитентов с прошедшими гейты покупками от $10 тыс. по месяцам подачи. Только
-// сводка: в 837 пока не отдаётся (решение владельца впереди).
-const breadthSets = new Map();
-for (const r of buys) {
-  if (!r._gate.ok || !(r.val >= MORNING.minVal)) continue;
-  const m = r.fdate.slice(0, 7);
-  (breadthSets.get(m) ?? breadthSets.set(m, new Set()).get(m)).add(r.cik);
+// Число разных эмитентов с прошедшими гейты покупками от $10 тыс. по месяцам подачи (lib/morning.mjs: breadthCounts, breadth).
+// Справка панели; 837 читает поле breadth, правило там под выключателем.
+// Иностранные частные эмитенты в счёт не идут (решение владельца 30.11.2026): та же пометка, что у утреннего списка (lib/fpi.mjs), но
+// с подписания закона (FPI.lawSigned) — первые формы таких эмитентов пошли в феврале–марте 2026, а fpiOf ставит пометку только с
+// OPENS_FROM. Справочника нет или он неполон — пометок нет, в поле breadth предупреждение warn.
+function fpiSince(r) {
+  if (!fpiRefs.first || r.fdate < FPI.lawSigned) return null;
+  const k = `${r.cik}|${r.T}|${r.fdate}`;
+  if (!fpiMemo.has(k)) fpiMemo.set(k, fpiVerdict({ cik: r.cik, ticker: r.T, fdate: r.fdate, bar0: bar0Of.get(r.T) ?? null }, fpiRefs, { ranges: symRanges, before: fpiBefore }));
+  return fpiMemo.get(k);
 }
+const breadthIn = breadthCounts(buys.filter(r => r._gate.ok && r.val >= MORNING.minVal), fpiSince);
 // --breadth-keep N — длина истории в файле (для сверки с эпизодами ревизии; на витрине 60 месяцев)
-const breadthOut = breadth(new Map([...breadthSets].map(([m, set]) => [m, set.size])), {
-  partialFrom: today.slice(0, 7), p: { ...BREADTH, keep: Number(argVal('--breadth-keep', BREADTH.keep)) },
+const breadthOut = breadth(breadthIn.counts, {
+  partialFrom: today.slice(0, 7), foreign: breadthIn.foreign, p: { ...BREADTH, keep: Number(argVal('--breadth-keep', BREADTH.keep)) },
 });
+if (breadthOut) {
+  breadthOut.through = buys.at(-1)?.fdate ?? null;   // последний день подачи в данных: по него идёт неполный текущий месяц
+  if (!fpiRefs.first) breadthOut.warn = `иностранные эмитенты не отделены (${fpiRefs.warn.join('; ')})`;
+}
 
 // Бэктест: ВСЕ покупки с ценами, включая отсеянные (с причиной) — экран «Статистика»
 // проверяет на собственных данных, что гейты режут именно шум, а не сигнал.
@@ -1099,7 +1107,8 @@ console.log(`[compute] ремонт рядов: пересчитано по сп
   console.log(`[compute] утренний список ${lastDay?.date ?? '—'}: ${lastDay?.rows.length ?? 0} бумаг от $10 млн, в основном списке (скор ≥${MORNING.scoreMin}) ${lastDay?.rows.filter(x => x.main).length ?? 0}`);
   console.log(`[compute] счётчик с ${COUNTER_FROM}: основной — ${fmtSum(counterOut.main)}; все от $10 млн — ${fmtSum(counterOut.all)}`);
   console.log(`[compute] здоровье сигнала: ${fmtHealth(healthOut)}`);
-  console.log(`[compute] всплеск покупок: ${breadthOut ? `на ${breadthOut.asOf} B3=${breadthOut.b3}, z=${breadthOut.z}, ${breadthOut.surge ? 'ВСПЛЕСК' : 'нет'}` : 'н/д'}`);
+  const fAsOf = breadthOut?.history.find(x => x.m === breadthOut.asOf)?.f ?? 0;
+  console.log(`[compute] всплеск покупок: ${breadthOut ? `на ${breadthOut.asOf} B3=${breadthOut.b3}, z=${breadthOut.z}, ${breadthOut.surge ? 'ВСПЛЕСК' : 'нет'}; иностранных эмитентов вне счёта месяца ${fAsOf}${breadthOut.warn ? '; ' + breadthOut.warn : ''}` : 'н/д'}`);
 }
 if (workingSet) {
   console.log(`[compute] рабочий набор: ${workingSet.n} бумаг, к SPY ${(workingSet.spy * 100).toFixed(1)}% (t=${workingSet.spyT}), `

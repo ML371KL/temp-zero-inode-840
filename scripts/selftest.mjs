@@ -23,7 +23,7 @@ import { cleanBotSplit, pickBotSplit, botSplitFresh, botRows, botExecLine, botBl
 import { attachBotSplit, attachBotSplitFile, BOT_SPLIT_FILE, BOT_SPLIT_MAX_BYTES } from './lib/botsplit.mjs';
 import { main as morningMain, liveVerdict, reconcileStage, d0Verdict } from './vps/morning-build.mjs';
 import { parseFeedJournal, loadFeed, pruneFeed, feedFile, reconcile, mergeFeedRows, parseAtom, filingPath } from './lib/feed.mjs';
-import { buildDay, buildDayFull, tradeResult, summarize, breadth, bestRole, tagsOf, sessionOf, scoreOf, costOf, compareMain, prevDays } from './lib/morning.mjs';
+import { buildDay, buildDayFull, tradeResult, summarize, breadth, breadthCounts, bestRole, tagsOf, sessionOf, scoreOf, costOf, compareMain, prevDays } from './lib/morning.mjs';
 import { HEALTH, healthY, healthDay, healthStep, nextStatus, healthTrace, signalHealth, looLimit } from './lib/morning.mjs';
 import { pickOpens, mergeOpens, nextTradingDay, opensOf, readOpens, writeOpens } from './lib/opens.mjs';
 import { nyWall, nyToMs } from './lib/nytime.mjs';
@@ -1002,6 +1002,23 @@ ok('всплеск покупок: z к 36 прошлым месяцам, пор
   const part = breadth(spike, { partialFrom: m(59) });
   assert.equal(part.asOf, m(58)); assert.equal(part.history.at(-1).p, 1);
   assert.equal(breadth(new Map()), null);
+});
+ok('всплеск покупок: иностранные эмитенты вне счёта, их число — поле f истории (разбор 30.11.2026)', () => {
+  const rows = [
+    { fdate: '2026-09-02', cik: 1 }, { fdate: '2026-09-15', cik: 1 }, { fdate: '2026-09-20', cik: 2 },
+    { fdate: '2026-10-01', cik: 3, fpi: 'forms' }, { fdate: '2026-10-02', cik: 4 },
+    { fdate: '2026-10-05', cik: 5, fpi: 'forms' }, { fdate: '2026-10-06', cik: 5 },   // у эмитента есть строка без пометки — он в счёте
+    { fdate: '2026-11-03', cik: 6, fpi: 'listed' },
+  ];
+  const { counts, foreign } = breadthCounts(rows, r => r.fpi ?? null);
+  assert.deepEqual([...counts], [['2026-09', 2], ['2026-10', 2]], 'эмитент 3 и строка-пометка эмитента 5 не считаются');
+  assert.deepEqual([...foreign], [['2026-10', 1], ['2026-11', 1]], 'вне счёта только эмитенты без строк без пометки');
+  assert.deepEqual([...breadthCounts(rows).counts], [['2026-09', 2], ['2026-10', 3], ['2026-11', 1]], 'без пометок — прежний счёт');
+  const b = breadth(counts, { foreign, partialFrom: '2026-11', p: { win: 3, need: 1, zThr: 2, keep: 60 } });
+  assert.equal(b.asOf, '2026-10');
+  assert.deepEqual(b.history.map(x => [x.m, x.b, x.f ?? 0, x.p ?? 0]), [['2026-09', 2, 0, 0], ['2026-10', 2, 1, 0], ['2026-11', 0, 1, 1]],
+    'месяц, где были только иностранные эмитенты, остаётся в истории с B = 0');
+  assert.equal('f' in breadth(counts).history[1], false, 'без foreign поля f нет');
 });
 ok('открытия: отбор дней входа из одного ответа, пропуски, слияние, календарь IWM', () => {
   const ohlc = [['2026-10-29', 10, 10.5], ['2026-10-30', 10.6, 10.4], ['2026-11-02', 10.4, 10.9], ['2026-11-03', null, 11]];
@@ -3933,8 +3950,11 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     writeJsonGz(join(P, 'reference', 'symbol-ranges.json.gz'), { FRNA: [[1, '2010-01-04', today]], OLDA: [[1, '2012-01-03', today]], LSTA: [[1, '2015-01-05', today]], NEWA: [[1, '2026-06-01', today]] });
     const FB = bizDays('2024-01-02', addDaysIso(today, -6)).at(-1);
     const tk = { 444: 'FRNA', 555: 'OLDA', 666: 'LSTA', 777: 'NEWA' };
+    // Покупка OLDA в марте 2025 — только для всплеска: у него должен быть хотя бы один полный месяц при любой дате прогона (месяц FB
+    // бывает текущим, неполным). На список дня FB она не влияет: старше окна prev (365 дней) и в другом дне подачи.
     writeJsonGz(join(P, 'trades', 'live.json.gz'), { v: SHARD_VERSION, amend: [],
-      trades: Object.keys(tk).map((cik, i) => T({ acc: 'F' + i, cik: Number(cik), t: tk[cik], fdate: FB, tdate: addDaysIso(FB, -1), owners: ceo, code: 'P', sh: 7500, px: 20, val: 150000, own: 1e5 })) });
+      trades: Object.keys(tk).map((cik, i) => T({ acc: 'F' + i, cik: Number(cik), t: tk[cik], fdate: FB, tdate: addDaysIso(FB, -1), owners: ceo, code: 'P', sh: 7500, px: 20, val: 150000, own: 1e5 }))
+        .concat([T({ acc: 'F9', cik: 555, t: 'OLDA', fdate: '2025-03-03', tdate: '2025-02-28', owners: ceo, code: 'P', sh: 7500, px: 20, val: 150000, own: 1e5 })]) });
     const putRefs = () => {
       writeJson(fpi.firstFormPath(P), { v: 1, quarters: allQ, first: { 444: '2026-03-10', 555: '2019-05-06' } });   // LSTA и NEWA в квартальных файлах нет: первая форма — в живом окне
       writeJson(fpi.fpiFormsPath(P), { v: 1, asOf: today, filled: ['x'], fillDone: true, ciks: { 444: FB, 555: FB } });
@@ -3953,18 +3973,28 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       for (const t of Object.keys(full.rows)) assert.deepEqual([lean.rows[t].fpi ?? null, lean.rows[t].main, lean.rows[t].score], [full.rows[t].fpi ?? null, full.rows[t].main, full.rows[t].score], t + ': сборка на сервере = полная');
       assert.equal(full.m.fpi.from, FB); assert.equal(full.m.fpi.firstForm, 2); assert.equal(full.m.fpi.forms, 2); assert.equal(full.m.fpi.warn, undefined);
       assert.deepEqual(full.m.counter.fpi.from, '2026-08-01');
+      // всплеск: иностранные эмитенты (FRNA — по отчётам, LSTA — давний листинг) в счёт месяца FB не идут, их число — поле f
+      const surge = site => { const b = readJson(join(P, site, 'data', 'stats.json')).breadth; return { b, fb: b.history.find(x => x.m === FB.slice(0, 7)) }; };
+      const sf = surge('full');
+      assert.deepEqual([sf.fb.b, sf.fb.f], [2, 2], 'всплеск: в счёте OLDA и NEWA, вне счёта FRNA и LSTA');
+      assert.equal(sf.b.warn, undefined); assert.equal(sf.b.through, FB, 'последний день подачи в данных');
+      assert.equal(sf.b.history.find(x => x.m === '2025-03').b, 1);
       // день подачи раньше --fpi-from: ни одна строка не меняется. До 24.11.2026 здесь стояла дата по умолчанию (MORNING.fpiFrom, тогда
       // «заглушка в будущем»); с этого дня FB (последний будний день не позже today − 6) её догоняет, и тест падал бы — дата задана явно
       run('off', ['--fpi-from', '2099-01-01']);
       const off = read('off');
       for (const t of Object.keys(off.rows)) { assert.equal('fpi' in off.rows[t], false); assert.equal(off.rows[t].main, true); }
       for (const t of Object.keys(off.rows)) for (const k of ['val', 'mx', 'score', 'dv', 'px', 'cost', 'tags', 'prev']) assert.deepEqual(off.rows[t][k], full.rows[t][k], `${t}.${k}: от пометки не зависит`);
+      assert.deepEqual(surge('off').b, sf.b, 'всплеск от --fpi-from не зависит: пометка с подписания закона');
       // справочника первой формы нет — пометок нет, сборка не падает, в файле предупреждение
       rmSync(fpi.firstFormPath(P));
       run('noref', ['--fpi-from', FB]);
       const noref = read('noref');
       for (const t of Object.keys(noref.rows)) { assert.equal('fpi' in noref.rows[t], false); assert.equal(noref.rows[t].main, true); }
       assert.match(noref.m.fpi.warn.join(' '), /нет справочника первой формы/);
+      const sn = surge('noref');
+      assert.deepEqual([sn.fb.b, sn.fb.f ?? 0], [4, 0], 'без справочника иностранные эмитенты не отделены');
+      assert.match(sn.b.warn, /иностранные эмитенты не отделены.*нет справочника первой формы/);
       // справочник первой формы неполон (идёт перечитывание кварталов) — то же
       writeJson(fpi.firstFormPath(P), { v: 1, quarters: allQ.slice(0, 20), first: { 555: '2019-05-06' } });
       run('partial', ['--fpi-from', FB]);
