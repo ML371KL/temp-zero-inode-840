@@ -146,14 +146,12 @@ export const formComplete = txt => /<\/SEC-DOCUMENT>\s*$/.test(String(txt ?? '')
 // дневном индексе form.idx и у ночной сборки
 export const filingPath = (cik, acc) => `edgar/data/${cik}/${acc.replace(/-/g, '')}/${acc}.txt`;
 export const legacyPath = (cik, acc) => `edgar/data/${cik}/${acc}.txt`;
-// Все адреса полного .txt подачи в порядке попыток: для каждого её CIK (первая запись ленты, затем остальные) — старый путь, затем путь
+// Все адреса полного .txt подачи в порядке попыток: сначала старые пути всех её CIK (первая запись ленты, затем остальные), потом пути
 // в папке подачи. Это один и тот же файл, но у каждого адреса своя запись в кэше CDN SEC. Зачем (аудит опозданий ленты 01.12.2026):
 // CDN держит ответ «нет файла» (404) 300 с; если кто-то спросил файл за секунды до того, как SEC его выложила, все повторы в эти 5 минут
-// получают тот же 404, хотя файл уже лежит. Чаще так «отравлен» путь в папке подачи (на него ведёт ссылка ленты getcurrent), старый
-// путь в живом опыте отдавал файл сразу.
+// получают тот же 404, хотя файл уже лежит. Так «отравлены» бывают пути в папке подачи — у обоих CIK (на папку ведёт ссылка каждой
+// записи ленты getcurrent); старые пути в живом опыте отдавали файл сразу.
 export function filingPaths(ciks, acc) {
-  const list = (Array.isArray(ciks) ? ciks : [ciks]).map(Number).filter(c => Number.isInteger(c) && c > 0);
-  const out = [];
-  for (const c of new Set(list)) out.push(legacyPath(c, acc), filingPath(c, acc));
-  return out;
+  const list = [...new Set((Array.isArray(ciks) ? ciks : [ciks]).map(Number).filter(c => Number.isInteger(c) && c > 0))];
+  return [...list.map(c => legacyPath(c, acc)), ...list.map(c => filingPath(c, acc))];
 }

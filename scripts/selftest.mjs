@@ -4217,14 +4217,14 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   });
 
   // ---------- аудит опозданий ленты 01.12.2026: закэшированный CDN ответ «нет файла» ----------
-  ok('лента (аудит 01.12): все CIK подачи из ленты; адреса её файла — старый путь, затем папка, для каждого CIK по порядку', () => {
+  ok('лента (аудит 01.12): все CIK подачи из ленты; адреса её файла — старые пути всех CIK по порядку, затем папки', () => {
     const ent = (acc, cik, role) => `<entry><title>4 - X (${cik}) (${role})</title><link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/${cik}/${acc.replace(/-/g, '')}/${acc}-index.htm"/>`
       + `<category scheme="https://www.sec.gov/" label="form type" term="4"/><id>urn:tag:sec.gov,2008:accession-number=${acc}</id></entry>`;
     const A = '0001193125-26-483363', B = '0001193125-26-483368';
     const e = parseAtom('<feed>' + ent(A, 1559438, 'Reporting') + ent(A, 1057060, 'Issuer') + ent(B, 1741873, 'Reporting') + ent(A, 1559438, 'Reporting') + '</feed>');
     assert.deepEqual(e.map(x => [x.acc, x.cik, x.ciks]), [[A, 1559438, [1559438, 1057060]], [B, 1741873, [1741873]]], 'cik — первой записи, как раньше; ciks — все, без повторов');
     assert.deepEqual(filingPaths([1559438, 1057060, 1559438], A), [
-      `edgar/data/1559438/${A}.txt`, `edgar/data/1559438/000119312526483363/${A}.txt`, `edgar/data/1057060/${A}.txt`, `edgar/data/1057060/000119312526483363/${A}.txt`]);
+      `edgar/data/1559438/${A}.txt`, `edgar/data/1057060/${A}.txt`, `edgar/data/1559438/000119312526483363/${A}.txt`, `edgar/data/1057060/000119312526483363/${A}.txt`]);
     assert.deepEqual(filingPaths(1741873, B), [`edgar/data/1741873/${B}.txt`, `edgar/data/1741873/000119312526483368/${B}.txt`], 'один CIK (записи журнала до правки)');
     assert.deepEqual(filingPaths([null, 0, 'x'], B), []);
     assert.equal(FEEDP.fileWaitMin, 15, 'файл ждём 15 минут: втрое дольше, чем CDN держит ответ «нет файла» (300 с)');
@@ -4234,8 +4234,8 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const dir = join(ROOT, '.selftest-feed-lag');
     rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });
     const [X, Y, Z, W] = [31, 32, 33, 34].map(accB), O = 777001, I = 555000, nd = a => a.replace(/-/g, '');
-    // «отравленные» адреса (CDN отдаёт закэшированный 404, хотя файл лежит): X — старый путь владельца; Y — оба пути владельца
-    const bad = new Set([`edgar/data/${O}/${X}.txt`, `edgar/data/${O}/${Y}.txt`, `edgar/data/${O}/${nd(Y)}/${Y}.txt`]);
+    // «отравленные» адреса (CDN отдаёт закэшированный 404, хотя файл лежит): X — старый путь владельца; Y — старые пути обоих CIK
+    const bad = new Set([`edgar/data/${O}/${X}.txt`, `edgar/data/${O}/${Y}.txt`, `edgar/data/${I}/${Y}.txt`]);
     const hits = [];
     let pageDown = false;
     const srv = createServer((req, res) => {
@@ -4255,26 +4255,26 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const loop = extra => feedRun(dir, base, ['--from', '00:00', '--until', '23:59', '--interval', '0.05', '--blind-exit-min', '0', ...extra]);
     const ofAcc = a => hits.filter(p => p.endsWith(`${a}.txt`));
     try {
-      // запуск 1, один такт: X — старый путь владельца «отравлен», тем же тактом взят путь в папке; Y — оба адреса владельца «отравлены»
+      // запуск 1, один такт: X — старый путь владельца «отравлен», тем же тактом взят старый путь эмитента; Y — оба старых пути «отравлены»
       const r1 = await feedRun(dir, base);
       assert.equal(r1.code, 0, r1.out);
       let j = journalOf(dir);
       assert.deepEqual(j.seen.get(X).ciks, [O, I], 'в записи seen — все CIK подачи');
-      assert.deepEqual(ofAcc(X), [`edgar/data/${O}/${X}.txt`, `edgar/data/${O}/${nd(X)}/${X}.txt`], 'сначала старый путь, при «нет файла» — сразу папка');
+      assert.deepEqual(ofAcc(X), [`edgar/data/${O}/${X}.txt`, `edgar/data/${I}/${X}.txt`], 'сначала старый путь, при «нет файла» — сразу старый путь второго CIK');
       const fx = j.forms.get(X);
-      assert.deepEqual([fx?.att, fx?.path, fx?.end], [2, `edgar/data/${O}/${nd(X)}/${X}.txt`, true], 'в журнале — с какой попытки и по какому адресу');
+      assert.deepEqual([fx?.att, fx?.path, fx?.end], [2, `edgar/data/${I}/${X}.txt`, true], 'в журнале — с какой попытки и по какому адресу');
       assert.match(r1.out, /файл получен с 2-й попытки/);
       assert.equal(j.forms.has(Y), false);
-      assert.deepEqual(ofAcc(Y), [`edgar/data/${O}/${Y}.txt`, `edgar/data/${O}/${nd(Y)}/${Y}.txt`], 'на первом такте — не больше двух адресов');
+      assert.deepEqual(ofAcc(Y), [`edgar/data/${O}/${Y}.txt`, `edgar/data/${I}/${Y}.txt`], 'на первом такте — не больше двух адресов');
       const st = j.stats.at(-1);
       assert.deepEqual([st.misses, st.retried], [3, 1], 'счёт промахов и поздних форм в записи stat');
-      // запуск 2, страница ленты лежит, три такта: Y берётся по старому пути эмитента (третий адрес)
+      // запуск 2, страница ленты лежит, три такта: Y берётся по пути в папке владельца (третий адрес)
       pageDown = true; hits.length = 0;
       const r2 = await loop([]);
       assert.equal(r2.code, 1, r2.out);
       j = journalOf(dir);
-      assert.deepEqual([j.forms.get(Y)?.att, j.forms.get(Y)?.path], [3, `edgar/data/${I}/${Y}.txt`]);
-      assert.deepEqual(ofAcc(Y), [`edgar/data/${O}/${Y}.txt`, `edgar/data/${O}/${nd(Y)}/${Y}.txt`, `edgar/data/${I}/${Y}.txt`], 'после первого такта — один адрес за такт');
+      assert.deepEqual([j.forms.get(Y)?.att, j.forms.get(Y)?.path], [3, `edgar/data/${O}/${nd(Y)}/${Y}.txt`]);
+      assert.deepEqual(ofAcc(Y), [`edgar/data/${O}/${Y}.txt`, `edgar/data/${I}/${Y}.txt`, `edgar/data/${O}/${nd(Y)}/${Y}.txt`], 'после первого такта — один адрес за такт');
       // ожидание по времени: Z (файла нет нигде) при ожидании 0 минут после первого такта из очереди выходит; W (сбой сети) — нет
       const seed = () => { rmSync(feedFile(dir, nyToday), { force: true }); writeFileSync(feedFile(dir, nyToday), [Z, W].map(acc => JSON.stringify({ k: 'seen', acc, cik: O, ciks: [O, I], form: '4', filed: nyToday, upd: null, t: 'x' })).join('\n') + '\n'); };
       seed(); hits.length = 0;
@@ -4284,12 +4284,12 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.equal((r3.out.match(new RegExp(`подача ${Z}: файла нет \\d+ мин по всем адресам — из очереди до перезапуска`, 'g')) ?? []).length, 1, 'выход из очереди — одна строка в журнале юнита');
       assert.equal(r3.out.includes(`подача ${W}: файла нет`), false, 'сбой сети из очереди не выводит');
       assert.equal(journalOf(dir).stats.at(-1).dropped, 1);
-      assert.deepEqual(ofAcc(W), [O, O, 'F', 'F', I, I].map((c, i) => c === 'F' ? `edgar/data/${O}/${nd(W)}/${W}.txt` : `edgar/data/${c}/${W}.txt`),
+      assert.deepEqual(ofAcc(W), [O, O, I, I, 'F', 'F'].map(c => c === 'F' ? `edgar/data/${O}/${nd(W)}/${W}.txt` : `edgar/data/${c}/${W}.txt`),
         'W: сбой сети ожидание не запускает — все три такта, по адресу за такт (с повтором запроса), без второго адреса тем же тактом');
       seed(); hits.length = 0;
       const r4 = await loop([]);
       assert.equal(r4.code, 1, r4.out);
-      assert.deepEqual(ofAcc(Z), [`edgar/data/${O}/${Z}.txt`, `edgar/data/${O}/${nd(Z)}/${Z}.txt`, `edgar/data/${I}/${Z}.txt`, `edgar/data/${I}/${nd(Z)}/${Z}.txt`],
+      assert.deepEqual(ofAcc(Z), [`edgar/data/${O}/${Z}.txt`, `edgar/data/${I}/${Z}.txt`, `edgar/data/${O}/${nd(Z)}/${Z}.txt`, `edgar/data/${I}/${nd(Z)}/${Z}.txt`],
         'Z при обычном ожидании: все четыре адреса по кругу за три такта');
       assert.equal(journalOf(dir).forms.size, 0);
       assert.equal(r4.out.includes('файла нет'), false, 'при обычном ожидании за три такта никто из очереди не вышел');
