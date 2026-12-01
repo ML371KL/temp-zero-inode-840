@@ -156,13 +156,22 @@ async function tick(stat) {
     }
   }
   stat.forms += got;
+  // Подача, файла которой «нет» дольше FILE_WAIT_MS, из очереди выходит до перезапуска — строка в журнале юнита, раз на подачу
+  // (сигнала в торговые часы по ней не будет; ночная сборка возьмёт её из индекса)
+  for (const [acc, since] of missSince) {
+    if (forms.has(acc) || dropped.has(acc) || Date.now() - since < FILE_WAIT_MS) continue;
+    dropped.add(acc); stat.dropped++;
+    log(`подача ${acc}: файла нет ${Math.round((Date.now() - since) / 60e3)} мин по всем адресам — из очереди до перезапуска`);
+  }
   if (gap) { stat.gaps++; log('РАЗРЫВ: три страницы ленты целиком новые — часть подач могла выпасть, их подберёт индекс'); }
   if (pageErr) throw pageErr;                                     // такт считается сбойным: ленту не прочитали
   return got;
 }
 
-// misses — ответов «нет файла» (и оборванных файлов) за запуск, retried — форм, скачанных не с первой попытки
-const stat = { polls: 0, errors: 0, forms: 0, gaps: 0, misses: 0, retried: 0 };
+// misses — ответов «нет файла» (и оборванных файлов) за запуск, retried — форм, скачанных не с первой попытки, dropped — подач,
+// вышедших из очереди: файла «нет» дольше FILE_WAIT_MS
+const stat = { polls: 0, errors: 0, forms: 0, gaps: 0, misses: 0, retried: 0, dropped: 0 };
+const dropped = new Set();
 let failed = 0, blindSince = null, lastStat = Date.now();
 pruneFeed(DIR, nyWall(Date.now()).slice(0, 10));
 write({ k: 'run', start: new Date().toISOString(), from: FROM, until: UNTIL, interval: INTERVAL_MS / 1000, rth: RTH_INTERVAL_SEC, v: 1, rev: PARSER_REV });

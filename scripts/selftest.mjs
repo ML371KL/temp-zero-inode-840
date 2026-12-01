@@ -4281,6 +4281,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       const r3 = await loop(['--file-wait-min', '0']);
       assert.equal(r3.code, 1, r3.out);
       assert.equal(ofAcc(Z).length, 2, 'Z: только первый такт (два адреса), дальше ожидание вышло: ' + ofAcc(Z).join(' '));
+      assert.equal((r3.out.match(new RegExp(`подача ${Z}: файла нет \\d+ мин по всем адресам — из очереди до перезапуска`, 'g')) ?? []).length, 1, 'выход из очереди — одна строка в журнале юнита');
+      assert.equal(r3.out.includes(`подача ${W}: файла нет`), false, 'сбой сети из очереди не выводит');
+      assert.equal(journalOf(dir).stats.at(-1).dropped, 1);
       assert.deepEqual(ofAcc(W), [O, O, 'F', 'F', I, I].map((c, i) => c === 'F' ? `edgar/data/${O}/${nd(W)}/${W}.txt` : `edgar/data/${c}/${W}.txt`),
         'W: сбой сети ожидание не запускает — все три такта, по адресу за такт (с повтором запроса), без второго адреса тем же тактом');
       seed(); hits.length = 0;
@@ -4289,6 +4292,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.deepEqual(ofAcc(Z), [`edgar/data/${O}/${Z}.txt`, `edgar/data/${O}/${nd(Z)}/${Z}.txt`, `edgar/data/${I}/${Z}.txt`, `edgar/data/${I}/${nd(Z)}/${Z}.txt`],
         'Z при обычном ожидании: все четыре адреса по кругу за три такта');
       assert.equal(journalOf(dir).forms.size, 0);
+      assert.equal(r4.out.includes('файла нет'), false, 'при обычном ожидании за три такта никто из очереди не вышел');
     } finally { await new Promise(r => srv.close(r)); rmSync(dir, { recursive: true, force: true }); }
   });
 
