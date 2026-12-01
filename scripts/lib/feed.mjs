@@ -10,13 +10,15 @@ import { marketCloseEt } from './calendar.mjs';
 // timeoutMs и retries — запрос к SEC: 10 с и один повтор (худший случай ~22 с вместо 230); backDays — за сколько прошлых дней сборщик
 // читает журналы при старте (длинные выходные); blindExitMin — слепота, после которой сборщик выходит с ошибкой (не меньше blindMinTicks
 // сбоев подряд): тревога юнита примерно через четверть часа, перезапусков не больше четырёх в час.
-// maxTries — сколько раз ждём файл подачи, которого у SEC ещё нет (ответ «нет файла») или который пришёл оборванным; maxNetFails —
-// сколько сбоев сети по одной подаче терпим за запуск (сбой сети попытку не списывает: иначе короткий сбой выбивал бы из очереди
-// первые подачи до конца дня).
+// fileWaitMin — сколько минут с первого ответа «нет файла» (404 или 403 хранилища) или оборванного файла ждём файл подачи. Время, а не
+// число попыток: CDN SEC отдаёт закэшированный ответ «нет файла» 300 с (замер 01.12.2026, аудит опозданий ленты), а прежние 18 попыток
+// (6 × 3) по такту ~16 с кончались через 270–300 с — подача, на которую CDN держал такой ответ, выпадала бы из очереди до конца дня.
+// maxNetFails — сколько сбоев сети по одной подаче терпим за запуск (сбой сети попытку не списывает и время ожидания не запускает:
+// иначе короткий сбой выбивал бы из очереди первые подачи до конца дня).
 // rthIntervalSec — шаг опроса в основную сессию биржи (09:30 — закрытие): по форме, принятой SEC в торговые часы, считается сигнал
 // контура B бота (lib/intraday.mjs), и минута ожидания в начале стоит ему 0,09% на сделку. Лимит SEC — 10 запросов в секунду с
 // адреса, лента держит не больше 2,5.
-export const FEED = { from: '06:00', until: '22:00', intervalSec: 45, rthIntervalSec: 15, rthFrom: '09:30', keepDays: 14, maxTries: 6, maxNetFails: 20, timeoutMs: 10000, retries: 1, backDays: 4, blindExitMin: 15, blindMinTicks: 3 };
+export const FEED = { from: '06:00', until: '22:00', intervalSec: 45, rthIntervalSec: 15, rthFrom: '09:30', keepDays: 14, fileWaitMin: 15, maxNetFails: 20, timeoutMs: 10000, retries: 1, backDays: 4, blindExitMin: 15, blindMinTicks: 3 };
 export const feedFile = (dir, nyDate) => join(dir, `${nyDate}.jsonl`);
 // Шаг опроса ленты в момент nowMs, секунд: rth — в основную сессию торгового дня (в сокращённый день она кончается в 13:00), base — в
 // остальное время. rth не задан или не меньше base — всегда base.
@@ -34,11 +36,13 @@ export const feedFormUsable = (f, day, rev) => !!f && f.rev === rev && f.end ===
 export const feedFormStale = (f, day) => !!f && f.end !== false && f.filed === day && Array.isArray(f.trades);
 
 // Журнал JSONL, по записи в строке:
-//   run  — старт сборщика; seen — номер подачи замечен в ленте {acc, cik, form, filed, upd, t};
-//   form — полный .txt скачан и разобран {acc, filed, at, acs, w, rev, end, trades, amend} (строки P и S — как у живого контура;
+//   run  — старт сборщика; seen — номер подачи замечен в ленте {acc, cik, ciks, form, filed, upd, t} (ciks — CIK всех записей формы
+//          в ленте, с 12.2026; у прежних записей только cik);
+//   form — полный .txt скачан и разобран {acc, filed, at, acs, w, rev, end, trades, amend, att?, path?} (строки P и S — как у живого контура;
 //          rev — ревизия разбора PARSER_REV, end — файл скачан целиком; у записей до 11.2026 этих полей нет; acs — время приёма SEC
-//          с секундами по Нью-Йорку, w — когда запись сделана (UTC): их читает только процесс сигналов, сборка списка — нет);
-//   stat — такт опроса {t, polls, errors, forms, pending, gap}.
+//          с секундами по Нью-Йорку, w — когда запись сделана (UTC): их читает только процесс сигналов, сборка списка — нет;
+//          att — с какой попытки скачан файл, если не с первой; path — адрес, если не первый из filingPaths);
+//   stat — такт опроса {t, polls, errors, forms, pending, gap, misses, retried}.
 // Оборванная последней строка (убили процесс посреди записи) не ломает чтение.
 export function parseFeedJournal(text) {
   const out = { seen: new Map(), forms: new Map(), stats: [], runs: [] };
@@ -114,25 +118,42 @@ export function mergeFeedRows(shard, forms, accs) {
 }
 
 // ---------- лента EDGAR getcurrent (atom) ----------
-// -> [{ acc, cik, form, updated, filed }] по одному на форму: одна форма встречается в ленте несколько раз
-// (эмитент и каждый инсайдер). updated — время из ленты, но ИСТИНА — <ACCEPTANCE-DATETIME> в самой форме.
+// -> [{ acc, cik, ciks, form, updated, filed }] по одному на форму: одна форма встречается в ленте несколько раз
+// (эмитент и каждый инсайдер). cik — из первой записи формы, ciks — CIK всех её записей по порядку (адреса файла подачи — filingPaths).
+// updated — время из ленты, но ИСТИНА — <ACCEPTANCE-DATETIME> в самой форме.
 export function parseAtom(xml) {
-  const out = [], seen = new Set();
+  const out = [], byAcc = new Map();
   for (const m of String(xml ?? '').matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
     const e = m[1];
     const acc = /accession-number=(\d{10}-\d{2}-\d{6})/.exec(e)?.[1] ?? /\/(\d{10}-\d{2}-\d{6})-index\.htm/.exec(e)?.[1];
     const href = /<link[^>]*href="([^"]+)"/.exec(e)?.[1] ?? '';
     const cik = /\/data\/(\d+)\//.exec(href)?.[1];
     const form = /<category[^>]*term="([^"]+)"/.exec(e)?.[1] ?? /<title>\s*([^\s<]+)/.exec(e)?.[1] ?? null;
-    if (!acc || !cik || seen.has(acc)) continue;
-    seen.add(acc);
+    if (!acc || !cik) continue;
+    const had = byAcc.get(acc);
+    if (had) { if (!had.ciks.includes(Number(cik))) had.ciks.push(Number(cik)); continue; }
     // «Filed:» — дата подачи по правилам SEC (та же, что в дневном индексе); в ленте она лежит в экранированном описании записи
     const filed = /Filed:(?:&lt;\/b&gt;|<\/b>)?\s*(\d{4}-\d{2}-\d{2})/.exec(e)?.[1] ?? null;
-    out.push({ acc, cik: Number(cik), form, updated: /<updated>([^<]+)<\/updated>/.exec(e)?.[1] ?? null, filed });
+    const rec = { acc, cik: Number(cik), ciks: [Number(cik)], form, updated: /<updated>([^<]+)<\/updated>/.exec(e)?.[1] ?? null, filed };
+    byAcc.set(acc, rec);
+    out.push(rec);
   }
   return out;
 }
 // Полный .txt подачи скачан целиком: кончается закрывающим тегом документа. Оборванный ответ дал бы «разобранную» форму без сделок.
 export const formComplete = txt => /<\/SEC-DOCUMENT>\s*$/.test(String(txt ?? ''));
-// Путь полного .txt формы под Archives/ (fetchFiling добавляет https://www.sec.gov/Archives/)
+// Путь полного .txt формы под Archives/ (fetchFiling добавляет https://www.sec.gov/Archives/): в папке подачи и старый — тот же, что в
+// дневном индексе form.idx и у ночной сборки
 export const filingPath = (cik, acc) => `edgar/data/${cik}/${acc.replace(/-/g, '')}/${acc}.txt`;
+export const legacyPath = (cik, acc) => `edgar/data/${cik}/${acc}.txt`;
+// Все адреса полного .txt подачи в порядке попыток: для каждого её CIK (первая запись ленты, затем остальные) — старый путь, затем путь
+// в папке подачи. Это один и тот же файл, но у каждого адреса своя запись в кэше CDN SEC. Зачем (аудит опозданий ленты 01.12.2026):
+// CDN держит ответ «нет файла» (404) 300 с; если кто-то спросил файл за секунды до того, как SEC его выложила, все повторы в эти 5 минут
+// получают тот же 404, хотя файл уже лежит. Чаще так «отравлен» путь в папке подачи (на него ведёт ссылка ленты getcurrent), старый
+// путь в живом опыте отдавал файл сразу.
+export function filingPaths(ciks, acc) {
+  const list = (Array.isArray(ciks) ? ciks : [ciks]).map(Number).filter(c => Number.isInteger(c) && c > 0);
+  const out = [];
+  for (const c of new Set(list)) out.push(legacyPath(c, acc), filingPath(c, acc));
+  return out;
+}

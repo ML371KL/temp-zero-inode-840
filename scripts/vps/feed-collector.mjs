@@ -20,11 +20,21 @@
 //    подряд» означало от 34 минут до полутора часов без тревоги (16.11 серия из 26 сбоев шла 103 минуты и до порога не дошла).
 //    При пороге 15 минут юнит выходит не чаще четырёх раз в час (15 мин слепоты + 30 с RestartSec), предел перезапусков юнита
 //    (StartLimitBurst=6 за час) не достигается — сборщик переживает сбой любой длины и возвращается сам.
+//
+// Опоздания на ~5,5 минуты (аудит 01.12.2026, audit-840-feed-lag-2026-12-01): с 30.11 около 12% форм торговых часов записывались через
+// 230–310 с после того, как лента увидела номер, хотя файл подачи SEC выложила вовремя. CDN SEC (Akamai) держит ответ «нет файла»
+// (404 NoSuchKey) 300 с: кто-то спросил файл за секунды до того, как он лёг в архив, и все повторы в эти 5 минут получают тот же 404.
+// У одного файла несколько адресов (старый путь edgar/data/<CIK>/<номер>.txt и путь в папке подачи — для каждого CIK подачи), у каждого
+// своя запись в кэше; поэтому:
+//  - форма качается по адресам из filingPaths по кругу: сначала старый путь, промах на первом такте подачи — сразу второй адрес, дальше
+//    по одному адресу за такт (запросов к SEC не больше прежнего: один на подачу за такт, плюс один на первом такте);
+//  - файл, которого «нет», ждём по времени (FEED.fileWaitMin), а не 18 попыток: те кончались через 270–300 с, ровно когда истекает
+//    запись кэша, и подача могла выпасть из очереди до конца дня.
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { politeFetch, SEC_UA } from '../lib/util.mjs';
 import { parseForm4Txt, acceptedAt, acceptedAtSec, edgarBase, PARSER_REV } from '../lib/edgar.mjs';
 import { nyWall, nyToMs } from '../lib/nytime.mjs';
-import { FEED, feedFile, loadFeed, pruneFeed, parseAtom, filingPath, formComplete, feedIntervalSec } from '../lib/feed.mjs';
+import { FEED, feedFile, loadFeed, pruneFeed, parseAtom, filingPaths, formComplete, feedIntervalSec } from '../lib/feed.mjs';
 
 const args = process.argv.slice(2);
 const argVal = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
@@ -39,6 +49,8 @@ const GAP_MS = 400;                                              // ≤ 2,5 за
 const FORM_FAILS_MAX = 3;                                        // столько подач подряд не скачалось — остаток очереди до следующего такта
 // Порог слепоты для выхода с ошибкой, минут (--blind-exit-min — только для самотестов)
 const BLIND_EXIT_MIN = Number(argVal('--blind-exit-min', String(FEED.blindExitMin)));
+// Сколько ждём файл подачи, которого «нет», минут (--file-wait-min — только для самотестов)
+const FILE_WAIT_MS = Number(argVal('--file-wait-min', String(FEED.fileWaitMin))) * 60e3;
 const blindExit = (failedTicks, blindMin) => failedTicks >= FEED.blindMinTicks && blindMin >= BLIND_EXIT_MIN;
 const PAGES = 3, PAGE = 100;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -52,7 +64,9 @@ const write = rec => { if (!DRY) appendFileSync(dayFile(), JSON.stringify(rec) +
 // Состояние — из журналов сегодняшнего и предыдущих дней (FEED.backDays): замеченные, разобранные, попытки скачать. Прошлые дни нужны,
 // чтобы первый такт в 06:00 не принимал вчерашние вечерние подачи, ещё стоящие в ленте, за новые (131–146 лишних скачиваний каждое
 // утро). Замеченная вчера, но не разобранная подача остаётся в очереди и добирается сегодня.
-const seen = new Map(), forms = new Set(), tries = new Map(), netFails = new Map();
+// attempts — запросов файла подачи за запуск (по нему выбирается адрес из filingPaths), missSince — первый ответ «нет файла» или
+// оборванный файл (с него идёт ожидание FILE_WAIT_MS), netFails — сбои сети
+const seen = new Map(), forms = new Set(), attempts = new Map(), missSince = new Map(), netFails = new Map();
 // Запуск посреди дня после уже работавшего сегодня сборщика (перезапуск после слепоты, сбоя, перезагрузки): три целиком новые
 // страницы на первом такте — настоящий разрыв, а не «накопившееся за ночь»
 let restarted = false;
@@ -63,26 +77,29 @@ let restarted = false;
   for (const a of j.forms.keys()) forms.add(a);
   restarted = loadFeed(DIR, today, 0).runs.length > 0;
 }
-// Очередь на скачивание: подачи, по которым сеть уже сбоила, идут последними — несдающаяся подача не держит остальных
-// Терпение считается тактами, а такт в торговые часы втрое короче: без поправки файл подачи, которого у SEC ещё нет, бросался бы
-// через полторы минуты вместо четырёх с половиной (независимое чтение 20.11.2026, М1). Множитель — отношение шагов.
+// Очередь на скачивание: подачи, по которым сеть уже сбоила, идут последними — несдающаяся подача не держит остальных.
+// Файл, которого «нет», ждём FILE_WAIT_MS с первого такого ответа. Сбои сети считаются тактами, а такт в торговые часы втрое короче:
+// множитель — отношение шагов (независимое чтение 20.11.2026, М1).
 const PATIENCE = RTH_INTERVAL_SEC > 0 && RTH_INTERVAL_SEC * 1000 < INTERVAL_MS ? Math.round(INTERVAL_MS / 1000 / RTH_INTERVAL_SEC) : 1;
-const pending = () => [...seen.values()]
-  .filter(s => !forms.has(s.acc) && (tries.get(s.acc) ?? 0) < FEED.maxTries * PATIENCE && (netFails.get(s.acc) ?? 0) < FEED.maxNetFails * PATIENCE)
+const pending = (now = Date.now()) => [...seen.values()]
+  .filter(s => !forms.has(s.acc) && (!missSince.has(s.acc) || now - missSince.get(s.acc) < FILE_WAIT_MS) && (netFails.get(s.acc) ?? 0) < FEED.maxNetFails * PATIENCE)
   .sort((a, b) => (netFails.get(a.acc) ?? 0) - (netFails.get(b.acc) ?? 0));
+const pathsOf = s => filingPaths(Array.isArray(s.ciks) && s.ciks.length ? s.ciks : [s.cik], s.acc);
 
 async function get(url) {
   const { body } = await politeFetch(url, { ua: SEC_UA, as: 'text', retries: FEED.retries, timeoutMs: FEED.timeoutMs, intervalMs: GAP_MS });
   return body;
 }
 
-// Скачать и разобрать подачу; false — файла ещё нет (повторим на следующем такте)
-async function fetchForm(s) {
+// Скачать и разобрать подачу; false — файла по этому адресу «нет» (следующая попытка — по следующему адресу из filingPaths)
+async function fetchForm(s, stat) {
   // fetchFiling не передаёт свой интервал, а у хоста по умолчанию ~7 запросов в секунду: подачи качаются тем же полите-запросом, что и страницы ленты
+  const paths = pathsOf(s), n = attempts.get(s.acc) ?? 0, path = paths[n % paths.length];
+  attempts.set(s.acc, n + 1);
   let txt;
-  try { txt = await get(`${edgarBase()}/Archives/${filingPath(s.cik, s.acc)}`); }
-  catch (e) { netFails.set(s.acc, (netFails.get(s.acc) ?? 0) + 1); throw e; }       // сбой сети: попытка не списывается, подача — в конец очереди
-  tries.set(s.acc, (tries.get(s.acc) ?? 0) + 1);
+  try { txt = await get(`${edgarBase()}/Archives/${path}`); }
+  catch (e) { netFails.set(s.acc, (netFails.get(s.acc) ?? 0) + 1); throw e; }       // сбой сети: ожидание не идёт, подача — в конец очереди
+  if (!txt || !formComplete(txt)) { if (!missSince.has(s.acc)) missSince.set(s.acc, Date.now()); stat.misses++; }
   if (!txt) return false;
   // Оборванный файл в журнал не пишется: запись без сделок выглядела бы разобранной формой, и подачу больше никто бы не скачал
   if (!formComplete(txt)) throw new Error('файл подачи оборван — повтор на следующем такте');
@@ -92,9 +109,12 @@ async function fetchForm(s) {
   const parsed = parseForm4Txt(txt, s.acc, filed);
   // rev — ревизия разбора, end — файл подачи скачан целиком: ночная сборка берёт из журнала только формы, разобранные её же
   // разбором и полные (live.mjs --feed-dir), остальные качает сама
-  // acs и w — для процесса сигналов в торговые часы (scripts/vps/signal-watch.mjs): время приёма SEC с секундами и момент записи
-  write({ k: 'form', acc: s.acc, filed, at: at ?? null, acs: acceptedAtSec(head), w: new Date().toISOString(), rev: PARSER_REV, end: true, trades: parsed.trades, amend: parsed.amend });
+  // acs и w — для процесса сигналов в торговые часы (scripts/vps/signal-watch.mjs): время приёма SEC с секундами и момент записи;
+  // att — с какой попытки скачан файл (нет поля — с первой), path — адрес, если не первый из filingPaths
+  const late = n > 0 ? { att: n + 1, ...(n % paths.length ? { path } : {}) } : {};
+  write({ k: 'form', acc: s.acc, filed, at: at ?? null, acs: acceptedAtSec(head), w: new Date().toISOString(), rev: PARSER_REV, end: true, trades: parsed.trades, amend: parsed.amend, ...late });
   forms.add(s.acc);
+  if (n > 0) { stat.retried++; log(`подача ${s.acc}: файл получен с ${n + 1}-й попытки по ${path}${missSince.has(s.acc) ? `, «нет файла» с первого ответа ${Math.round((Date.now() - missSince.get(s.acc)) / 1000)} с` : ''}`); }
   return true;
 }
 
@@ -108,9 +128,14 @@ async function tick(stat) {
       if (!entries.length) break;
       const fresh = entries.filter(e => !seen.has(e.acc) && (e.form == null || e.form === '4' || e.form === '4/A'));
       for (const e of fresh) {
-        const rec = { k: 'seen', acc: e.acc, cik: e.cik, form: e.form, filed: e.filed, upd: e.updated, t: new Date().toISOString() };
+        const rec = { k: 'seen', acc: e.acc, cik: e.cik, ciks: e.ciks, form: e.form, filed: e.filed, upd: e.updated, t: new Date().toISOString() };
         seen.set(e.acc, rec);
         write(rec);
+      }
+      // CIK, которых не было при первой встрече (записи формы на границе страниц), — в память: ещё адреса файла для очереди
+      for (const e of entries) {
+        const s = seen.get(e.acc);
+        if (s && !forms.has(e.acc) && e.ciks?.some(c => !(s.ciks ?? [s.cik]).includes(c))) s.ciks = [...new Set([...(s.ciks ?? [s.cik]), ...e.ciks])];
       }
       if (!fresh.length) break;                                    // страница целиком знакома — глубже не идём
       if (page === PAGES - 1 && fresh.length === entries.length && !backlog) gap = true;
@@ -118,8 +143,14 @@ async function tick(stat) {
   } catch (e) { pageErr = e; }                                    // страница не ответила: замеченные раньше формы всё равно качаем
   let got = 0, fails = 0;
   for (const s of pending()) {
-    try { if (await fetchForm(s)) got++; fails = 0; }
-    catch (e) {
+    try {
+      let ok = await fetchForm(s, stat);
+      // Первый запрос подачи ответил «нет файла» — сразу следующий адрес того же файла: у него своя запись в кэше CDN, и ждать такт
+      // незачем. Только на первом такте подачи; дальше — один адрес за такт по кругу.
+      if (!ok && attempts.get(s.acc) === 1 && pathsOf(s).length > 1) ok = await fetchForm(s, stat);
+      if (ok) got++;
+      fails = 0;
+    } catch (e) {
       stat.errors++; log(`подача ${s.acc}: ${e.message}`);
       if (++fails >= FORM_FAILS_MAX) { log(`${fails} подачи подряд не скачались — остаток очереди ждёт следующего такта`); break; }
     }
@@ -130,7 +161,8 @@ async function tick(stat) {
   return got;
 }
 
-const stat = { polls: 0, errors: 0, forms: 0, gaps: 0 };
+// misses — ответов «нет файла» (и оборванных файлов) за запуск, retried — форм, скачанных не с первой попытки
+const stat = { polls: 0, errors: 0, forms: 0, gaps: 0, misses: 0, retried: 0 };
 let failed = 0, blindSince = null, lastStat = Date.now();
 pruneFeed(DIR, nyWall(Date.now()).slice(0, 10));
 write({ k: 'run', start: new Date().toISOString(), from: FROM, until: UNTIL, interval: INTERVAL_MS / 1000, rth: RTH_INTERVAL_SEC, v: 1, rev: PARSER_REV });
