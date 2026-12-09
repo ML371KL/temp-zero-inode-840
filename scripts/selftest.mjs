@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { secDate, parseTsv, addDaysIso, isoToday, readJson, writeJson, writeJsonGz, readJsonGz, isIsoDate } from './lib/util.mjs';
 import { zipCreate, zipExtract } from './lib/zip.mjs';
-import { normalizeQuarterZip, relFlags, parseFormIdx, parseForm4Txt, acceptedAt, SHARD_VERSION } from './lib/edgar.mjs';
+import { normalizeQuarterZip, relFlags, parseFormIdx, parseForm4Txt, acceptedAt, SHARD_VERSION, parseTickerRef } from './lib/edgar.mjs';
 import {
   mergeSeries, writePriceCache, nominalFactor, sanitizeSeries, metaAcceptable, normalizeTiingo,
   trimFrozenTail, repairUnadjustedSplits, clipToInstrument, cutAtDataBreak, listedThrough, fetchYahooDaily, turnover20,
@@ -19,7 +19,7 @@ import { isSecClosed, isMarketClosed } from './lib/calendar.mjs';
 import * as buildCalendar from './lib/calendar.mjs';
 import * as webCalendar from '../web/calendar.js';
 import { missedSecDays, staleState, DEADLINE_NY_HOUR, STALE_MIN_MISSED } from '../web/stale.js';
-import { cleanBotSplit, pickBotSplit, botSplitFresh, botRows, botExecLine, botBlockHtml } from '../web/botsplit.js';
+import { cleanBotSplit, pickBotSplit, botSplitFresh, botRows, botExecLine, botBlockHtml, botCheckLine } from '../web/botsplit.js';
 import { attachBotSplit, attachBotSplitFile, BOT_SPLIT_FILE, BOT_SPLIT_MAX_BYTES } from './lib/botsplit.mjs';
 import { main as morningMain, liveVerdict, reconcileStage, d0Verdict } from './vps/morning-build.mjs';
 import { parseFeedJournal, loadFeed, pruneFeed, feedFile, reconcile, mergeFeedRows, parseAtom, filingPath } from './lib/feed.mjs';
@@ -33,7 +33,7 @@ import { applyGates, isPlanned, isNonCommon, isImplausible } from './lib/gates.m
 import { isEntityName, isPersonOwner, buildOwnerGroups, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection, typicalBuyValue } from './lib/routine.mjs';
 import { classifyFootnotes, rowFootnoteFlags } from './lib/footnotes.mjs';
-import { loadAllTrades, issuerCategory } from './lib/universe.mjs';
+import { loadAllTrades, issuerCategory, resolveTicker, resolveClass, classCandidates, classFetchTickers, classListings, formTokens, normTicker, classLetter, lowsTicker, foreignTicker, lowsKeys } from './lib/universe.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 process.env.MORNING_URL = 'http://127.0.0.1:9';        // отметки писем (notify.mjs) в тестах не уходят в боевой воркер
@@ -649,6 +649,171 @@ ok('issuerCategory: у мёртвого эмитента площадка бер
   assert.equal(issuerCategory({ cik: 444, t: 'ZZZZ', tdate: '2018-05-05' }, ref, ranges), 'unknown');
   assert.equal(issuerCategory({ cik: 222, t: 'DEAD', tdate: '2018-05-05' }, ref, null), 'unknown', 'без реестра поведение прежнее');
 });
+
+// ---------- классы акций (задание 09.12.2026, Б1) ----------
+{
+  const SEC = { fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+    [1726173, 'Biglari Holdings Inc.', 'BH-A', 'NYSE'], [1726173, 'Biglari Holdings Inc.', 'BH', 'NYSE'],
+    [1560385, 'Liberty Media Corp', 'FWONA', 'Nasdaq'], [1560385, 'Liberty Media Corp', 'FWONK', 'Nasdaq'], [1560385, 'Liberty Media Corp', 'FWONB', 'OTC'],
+    [1712184, 'Liberty Latin America Ltd.', 'LILA', 'Nasdaq'], [1712184, 'Liberty Latin America Ltd.', 'LILAK', 'Nasdaq'], [1712184, 'Liberty Latin America Ltd.', 'LILAP', 'Nasdaq'],
+    [1336917, 'Under Armour', 'UAA', 'NYSE'], [1336917, 'Under Armour', 'UA', 'NYSE'],
+    [43920, 'GREIF, INC', 'GEF', 'NYSE'], [43920, 'GREIF, INC', 'GEF-B', 'NYSE'],
+    [19617, 'JPMORGAN CHASE & CO', 'JPM', 'NYSE'], [19617, 'JPMORGAN CHASE & CO', 'JPM-PC', 'NYSE'],
+    [1326801, 'Meta Platforms', 'META', 'Nasdaq'],
+  ] };
+  const ref = parseTickerRef(SEC);
+  // закрытия дня сделки по тикерам (номинал), нет ключа — ряда нет
+  const C = { 'BH-A': 1847.58, BH: 366.0, FWONA: 65.24, FWONK: 72.05, LSXMK: 29.31, LILA: 16.7, LILAK: 16.6, UAA: 5.31, UA: 5.06,
+    GEF: 55.9, 'GEF-B': 70.3, JPM: 26.0, 'JPM-PC': 25.02, META: 250, FB: 249.5 };
+  const closeAt = c => t => (t in c ? c[t] : null);
+  const at = closeAt(C);
+  const ranges = { LSXMK: [[1, '2013-01-10', '2024-09-09']], FB: [[1, '2012-05-18', '2022-06-08'], [1, '2025-03-01', '2026-08-03']] };
+  const row = (cik, t, sec, px, tdate = '2026-11-19') => ({ cik, t, sec, px, tdate });
+
+  ok('классы акций: справочник хранит все листинги эмитента, первый — как раньше', () => {
+    assert.deepEqual(ref.get(1726173), { ticker: 'BH-A', exchange: 'NYSE', name: 'Biglari Holdings Inc.', all: [['BH-A', 'NYSE'], ['BH', 'NYSE']] });
+    assert.deepEqual(ref.get(1326801), { ticker: 'META', exchange: 'Nasdaq', name: 'Meta Platforms' }, 'один листинг — без all');
+    assert.deepEqual(classListings(ref.get(1560385)), ['FWONA', 'FWONK'], 'внебиржевой FWONB — не листинг');
+    assert.equal(classListings(ref.get(1326801)), null);
+  });
+
+  ok('классы акций: тикеры из поля формы', () => {
+    assert.deepEqual(formTokens('Z AND ZG'), ['Z', 'ZG']);
+    assert.deepEqual(formTokens('GEF, GEF.B'), ['GEF', 'GEF-B']);
+    assert.deepEqual(formTokens('GEF,GEF.B'), ['GEF', 'GEF-B']);
+    assert.deepEqual(formTokens('MOGA/MOGB'), ['MOGA', 'MOGB']);
+    assert.deepEqual(formTokens('BH.A'), ['BH-A']);
+    assert.deepEqual(formTokens('BRK/B'), ['BRK-B']);
+    assert.deepEqual(formTokens(''), []);
+    assert.equal(normTicker(' bh.a '), 'BH-A');
+    assert.equal(classLetter('Series C Liberty SiriusXM Common Stock'), 'C');
+    assert.equal(classLetter('Class B common stock'), 'B');
+    assert.equal(classLetter('Common Stock'), null);
+  });
+
+  ok('классы акций: Biglari — класс по закрытию дня сделки, форма пишет «BH» у обоих', () => {
+    // живые формы 23.11 и 30.11.2026: класс B по $357–366 был записан на BH-A ($1 850)
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class B common stock', 364.23), ref, at), { T: 'BH', how: 'price' });
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class A common stock', 1823.63), ref, at), { T: 'BH-A', how: 'price' });
+    // ряда класса B ещё нет (первый прогон после выпуска): класс A далеко — тикер формы; класс A рядом — он
+    const noB = closeAt({ 'BH-A': 1847.58 });
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class B common stock', 364.23), ref, noB), { T: 'BH', how: 'form' });
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class A common stock', 1823.63), ref, noB), { T: 'BH-A', how: 'price' });
+    // без рядов вовсе: класс B — по букве класса не выбрать (у BH нет буквы), по тикеру формы — BH
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class B common stock', 364.23), ref, () => null), { T: 'BH', how: 'form' });
+    assert.equal(resolveTicker(row(1726173, 'BH', 'Class B common stock', 364.23), ref), 'BH-A', 'прежний выбор — первый листинг');
+  });
+
+  ok('классы акций: один листинг и переименование — как раньше', () => {
+    // форма 2016 года с тикером FB: справочник даёт META, тикер формы с рядом кандидатом не становится
+    assert.deepEqual(resolveClass(row(1326801, 'FB', 'Class A Common Stock', 249.5, '2016-05-05'), ref, at, { ranges }), { T: 'META', how: 'ref' });
+    assert.deepEqual(classCandidates(row(1326801, 'FB', 'Class A Common Stock', 249.5), ref, ranges), []);
+    // привилегированные эмитента кандидатами не становятся, даже если цена формы ближе к ним
+    assert.deepEqual(resolveClass(row(19617, 'JPM', 'Common Stock', 25.0), ref, at), { T: 'JPM', how: 'ref' });
+  });
+
+  ok('классы акций: класс ушёл в другую компанию — тикер формы с рядом и подтверждением реестра', () => {
+    const r = row(1560385, 'LSXMK', 'Series C Liberty SiriusXM Common Stock', 29.22, '2024-03-05');
+    assert.deepEqual(resolveClass(r, ref, at, { ranges }), { T: 'LSXMK', how: 'price' });
+    // без реестра LSXMK не кандидат; буква C указала бы на FWONK, но его цена не сходится с ценой формы — справочник
+    assert.deepEqual(resolveClass(r, ref, at), { T: 'FWONA', how: 'ref' });
+    // реестр говорит, что на дату сделки символ принадлежал другому инструменту, — не кандидат
+    assert.deepEqual(classCandidates({ ...r, t: 'FB', cik: 1560385, tdate: '2016-01-01' }, ref, ranges).includes('FB'), false);
+  });
+
+  ok('классы акций: близкие цены — буква класса из названия, затем тикер формы', () => {
+    // Under Armour пишет «UA» и у класса A: класс A — UAA, класс C — тикер формы UA
+    assert.deepEqual(resolveClass(row(1336917, 'UA', 'Class A Common Shares', 5.2), ref, at), { T: 'UAA', how: 'title' });
+    assert.deepEqual(resolveClass(row(1336917, 'UA', 'Class C Common Shares', 5.2), ref, at), { T: 'UA', how: 'form' });
+    // LILA: форма пишет «LILA», у класса C (у Liberty — буква K) сосед LILAK; привилегированный LILAP не кандидат
+    assert.deepEqual(classCandidates(row(1712184, 'LILA', 'Class C Common Shares', 16.65), ref), ['LILA', 'LILAK']);
+    assert.deepEqual(resolveClass(row(1712184, 'LILA', 'Class C Common Shares', 16.65), ref, at), { T: 'LILAK', how: 'title' });
+    assert.deepEqual(resolveClass(row(1712184, 'LILA', 'Class A Common Shares', 16.65), ref, at), { T: 'LILA', how: 'ref' });
+    // Greif: «GEF, GEF-B» — оба; класс B по цене, класс A — первый листинг
+    assert.deepEqual(resolveClass(row(43920, 'GEF, GEF-B', 'Class B Common Stock', 70.2), ref, at), { T: 'GEF-B', how: 'price' });
+    assert.deepEqual(resolveClass(row(43920, 'GEF, GEF-B', 'Class A Common Stock', 55.89), ref, at), { T: 'GEF', how: 'price' });
+    // строка не обыкновенных акций — класс не выбирается
+    assert.deepEqual(resolveClass(row(43920, 'GEF', 'Class B Preferred', 70.2), ref, at, { nonCommon: s => /preferred/i.test(s) }), { T: 'GEF', how: 'ref' });
+  });
+
+  ok('классы акций (ревью #36, п. 1): однозначная буква класса — раньше цены; цена решает без буквы, при двух подходящих или явно чужой цене', () => {
+    const ref2 = parseTickerRef({ fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+      [1336917, 'Under Armour', 'UAA', 'NYSE'], [1336917, 'Under Armour', 'UA', 'NYSE'],
+      [920760, 'LENNAR CORP /NEW/', 'LEN', 'NYSE'], [920760, 'LENNAR CORP /NEW/', 'LEN-B', 'NYSE'],
+      [999001, 'Test Tracking Co', 'TSTA', 'Nasdaq'], [999001, 'Test Tracking Co', 'TSTC', 'Nasdaq'], [999001, 'Test Tracking Co', 'TSTK', 'Nasdaq'],
+    ] });
+    // Under Armour 14.05.2026: форма «UA», «Class A», 4,97 при UAA 5,11 и UA 4,99 — по цене на краю порога выходил UA
+    const ua = row(1336917, 'UA', 'Class A Common Stock', 4.97, '2026-05-14');
+    assert.deepEqual(resolveClass(ua, ref2, closeAt({ UAA: 5.11, UA: 4.99 })), { T: 'UAA', how: 'title' });
+    // цена буквы явно не сходится (дальше 10%) — решает цена
+    assert.deepEqual(resolveClass(ua, ref2, closeAt({ UAA: 6.0, UA: 4.99 })), { T: 'UA', how: 'price' });
+    // Lennar «Class B»: ряда LEN-B нет, LEN рядом с ценой формы — раньше LEN по правилу одной цены
+    const len = row(920760, 'LEN', 'Class B Common Stock', 104.5, '2025-03-14');
+    assert.deepEqual(classCandidates(len, ref2), ['LEN', 'LEN-B']);
+    assert.deepEqual(resolveClass(len, ref2, closeAt({ LEN: 107.0 })), { T: 'LEN-B', how: 'title' });
+    assert.deepEqual(resolveClass(len, ref2, closeAt({ LEN: 112.0, 'LEN-B': 104.9 })), { T: 'LEN-B', how: 'price' }, 'цена и буква согласны — how прежний');
+    // «Class A» у Lennar: у LEN буквы нет, соседа LEN-A нет — выбирать не из чего, как раньше
+    assert.deepEqual(resolveClass(row(920760, 'LEN', 'Class A Common Stock', 115, '2025-03-14'), ref2, closeAt({ LEN: 115.2, 'LEN-B': 104.9 })), { T: 'LEN', how: 'ref' });
+    // буква C подходит двум кандидатам (C и K) — неоднозначна, решает цена
+    const tst = row(999001, 'TSTA, TSTC, TSTK', 'Class C Common Stock', 10, '2026-03-02');
+    assert.deepEqual(resolveClass(tst, ref2, closeAt({ TSTA: 20, TSTC: 10.5, TSTK: 10.02 })), { T: 'TSTK', how: 'price' });
+  });
+
+  ok('классы акций (ревью #36, п. 3): тикер формы, который сейчас у другого эмитента, — только по сравнению цен или с его именем в названии бумаги', () => {
+    const ref3 = parseTickerRef({ fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+      [2076739, 'SC II Acquisition Corp.', 'SCII', 'Nasdaq'], [2076739, 'SC II Acquisition Corp.', 'SCIIR', 'Nasdaq'], [2076739, 'SC II Acquisition Corp.', 'SCIIU', 'Nasdaq'],
+      [2053799, 'Kochav Defense Acquisition Corp.', 'KCHV', 'Nasdaq'], [2053799, 'Kochav Defense Acquisition Corp.', 'KCHVR', 'Nasdaq'],
+      [2053799, 'Kochav Defense Acquisition Corp.', 'KCHVU', 'Nasdaq'],
+    ] });
+    const rng = { KCHV: [[1, '2025-06-01', '2026-12-08']] };
+    // SC II Acquisition, форма 01.12.2025 с тикером «KCHV»: реестр подтверждает инструмент, но он — Kochav
+    const sc = row(2076739, 'KCHV', 'Class A Ordinary Shares', 10.02, '2025-12-01');
+    assert.deepEqual(classCandidates(sc, ref3, rng), ['SCII', 'KCHV'], 'ряд KCHV качается — он нужен для сравнения');
+    assert.equal(foreignTicker(sc, ref3, 'KCHV'), true); assert.equal(foreignTicker(sc, ref3, 'SCII'), false);
+    // ряда SCII на день сделки нет: KCHV — единственный ряд с ценой, раньше он и выбирался; теперь — справочник CIK
+    assert.deepEqual(resolveClass(sc, ref3, closeAt({ KCHV: 10.03 }), { ranges: rng }), { T: 'SCII', how: 'ref' });
+    // оба ряда с ценой, цены рядом — справочник
+    assert.deepEqual(resolveClass(sc, ref3, closeAt({ KCHV: 10.03, SCII: 10.05 }), { ranges: rng }), { T: 'SCII', how: 'ref' });
+    // сравнение цен: свой ряд явно далеко, чужой рядом — чужой
+    assert.deepEqual(resolveClass(sc, ref3, closeAt({ KCHV: 10.03, SCII: 14.0 }), { ranges: rng }), { T: 'KCHV', how: 'price' });
+    // название бумаги называет того эмитента — кандидат как свой
+    const named = { ...sc, sec: 'Kochav Defense Class A Ordinary Shares' };
+    assert.equal(foreignTicker(named, ref3, 'KCHV'), false);
+    assert.deepEqual(resolveClass(named, ref3, closeAt({ KCHV: 10.03 }), { ranges: rng }), { T: 'KCHV', how: 'price' });
+    // тикера нет в справочнике (LSXMK: класс ушёл, ряд остался) — чужим не считается, как раньше
+    assert.equal(foreignTicker(row(1560385, 'LSXMK', 'Series C Liberty SiriusXM Common Stock', 29.22, '2024-03-05'), ref, 'LSXMK'), false);
+  });
+
+  ok('классы акций (ревью #36, п. 5): тикер формы в другом написании («BH.A», «BRK/B») — ключ слоя минимумов по ряду строки, прежнее написание — запасной', () => {
+    const refB = parseTickerRef({ fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+      [1067983, 'BERKSHIRE HATHAWAY INC', 'BRK-B', 'NYSE'], [1067983, 'BERKSHIRE HATHAWAY INC', 'BRK-A', 'NYSE'], [1326801, 'Meta Platforms', 'META', 'Nasdaq'],
+    ] });
+    // «BH.A» — тот же класс A, что ряд BH-A: под ним lows.mjs добирает минимумы кандидатов
+    assert.equal(lowsTicker(row(1726173, 'BH.A', 'Class A common stock', 1823.63), 'BH-A', ref), 'BH-A');
+    assert.deepEqual(lowsKeys(row(1726173, 'BH.A', 'Class A common stock', 1823.63), 'BH-A', ref), ['BH-A', 'BH.A'], 'слой до 12.2026 — под «BH.A»');
+    assert.equal(lowsTicker(row(1067983, 'BRK/B', 'Class B Common Stock', 455.1), 'BRK-B', refB), 'BRK-B');
+    // запасной ключ — поле формы как есть, если в нём один тикер, тот же в другом написании («BRKB», «NYSE: BRK.B»)
+    assert.deepEqual(lowsKeys(row(1067983, 'BRKB', 'Class B Common Stock', 455.1), 'BRK-B', refB), ['BRK-B', 'BRKB']);
+    assert.deepEqual(lowsKeys(row(1067983, 'NYSE: BRK.B', 'Class B Common Stock', 455.1), 'BRK-B', refB), ['BRK-B', 'NYSE: BRK.B']);
+    assert.deepEqual(lowsKeys(row(1067983, 'BRK.A, BRK.B', 'Class B Common Stock', 455.1), 'BRK-B', refB), ['BRK-B'], 'два тикера в поле — запасного нет');
+    // тот же тикер в том же написании — один ключ
+    assert.deepEqual(lowsKeys(row(1726173, 'BH', 'Class B common stock', 364.23), 'BH', ref), ['BH']);
+    // один листинг у эмитента — ключ прежний, по тикеру формы
+    assert.deepEqual(lowsKeys(row(1326801, 'META', 'Class A Common Stock', 250), 'META', refB), ['META']);
+    assert.deepEqual(lowsKeys(row(1326801, 'FB', 'Class A Common Stock', 249.5), 'META', refB), ['FB']);
+  });
+
+  ok('классы акций: ряды для загрузки и ключ слоя минимумов', () => {
+    assert.deepEqual(classFetchTickers(row(1726173, 'BH', 'Class B common stock', 364.23), ref), ['BH-A', 'BH']);
+    assert.deepEqual(classFetchTickers(row(1326801, 'META', 'Common', 250), ref), []);
+    // форма «BH», строка класса A: минимум дня — ряда BH-A, а не BH
+    assert.equal(lowsTicker(row(1726173, 'BH', 'Class A common stock', 1823.63), 'BH-A', ref), 'BH-A');
+    assert.equal(lowsTicker(row(1726173, 'BH', 'Class B common stock', 364.23), 'BH', ref), 'BH');
+    // переименование: ключ слоя — тикер формы, как раньше
+    assert.equal(lowsTicker(row(1326801, 'FB', 'Class A Common Stock', 249.5), 'META', ref), 'FB');
+    assert.equal(lowsTicker(row(43920, 'GEF, GEF-B', 'Class B Common Stock', 70.2), 'GEF-B', ref), 'GEF-B');
+  });
+}
 
 // ---------- юрлица и кластеры ----------
 ok('entity: различение физлиц и юрлиц', () => {
@@ -2607,6 +2772,57 @@ ok('сводка бота: образец, записанный самим бо�
   assert.deepEqual(botRows(c, 1e4).map(r => [r.key, r.n, Math.round(r.money)]), [['main', 4, 66], ['rule', 1, 71], ['trial', 1, -33], ['total', 6, 104]]);
   assert.deepEqual(botRows(c, 1e4).map(r => [r.gross, r.cost, r.net]), [[0.002162, 0.000523, 0.001639], [0.0075, 0.0004, 0.0071], [-0.0029, 0.0004, -0.0033], [0.002208, 0.000482, 0.001726]]);
 });
+// Б4 (задание 09.12.2026): мера живой проверки бота — блок check сводки; строка «Счёт бота» под здоровьем сигнала
+const BS_CHECK = { since: '2026-11-16', n: 44, noex: 0, gross: -0.001992, net: -0.002683, stages: [[120, -0.0038], [200, -0.0023]] };
+const bsF = {
+  esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+  cls: v => (v === null || v === undefined ? '' : v > 0 ? 'pos' : v < 0 ? 'neg' : ''),
+  fmtDate: iso => iso.split('-').reverse().join('.'), fmtPct: (v, d) => (v * 100).toFixed(d) + '%',
+  plural: (n, a, b, c) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? a : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? b : c}`,
+};
+ok('сводка бота: блок check (мера живой проверки) проходит белый список; без блока — как раньше; неверный отбрасывается один (ревью #36, п. 7)', () => {
+  const c = cleanBotSplit(bsSplit({ check: BS_CHECK }));
+  assert.deepEqual(c.check, BS_CHECK);
+  assert.equal('check' in cleanBotSplit(bsSplit()), false, 'бот до правки: блока нет, ключа нет');
+  const empty = { since: null, n: 0, noex: 0, gross: null, net: null, stages: [[120, -0.0038]] };
+  assert.deepEqual(cleanBotSplit(bsSplit({ check: empty })).check, empty);
+  // лишние поля блока отбрасываются
+  assert.deepEqual(Object.keys(cleanBotSplit(bsSplit({ check: { ...BS_CHECK, account: 'U1234567' } })).check), ['since', 'n', 'noex', 'gross', 'net', 'stages']);
+  for (const [bad, what] of [
+    [null, 'null'], [[], 'массив'], [{ ...BS_CHECK, n: -1 }, 'n'], [{ ...BS_CHECK, n: 1.5 }, 'n дробное'], [{ ...BS_CHECK, gross: null }, 'gross при сделках'],
+    [{ ...BS_CHECK, n: 0 }, 'среднее без сделок'], [{ ...BS_CHECK, net: 0.5 }, 'после издержек лучше, чем до'], [{ ...BS_CHECK, since: '16.11.2026' }, 'since'],
+    [{ ...BS_CHECK, since: null }, 'since при сделках'], [{ ...BS_CHECK, stages: [[200, -0.0023], [120, -0.0038]] }, 'ступени не по росту'],
+    [{ ...BS_CHECK, stages: [[120, -0.38]] }, 'порог в процентах'], [{ ...BS_CHECK, stages: [[0, -0.0038]] }, 'ступень 0'], [{ ...BS_CHECK, stages: [[120]] }, 'не пара'],
+    [{ ...BS_CHECK, stages: 'x' }, 'не список'], [{ ...BS_CHECK, noex: '1' }, 'noex'],
+  ]) {
+    const why = {};
+    assert.deepEqual(cleanBotSplit(bsSplit({ check: bad }), why), cleanBotSplit(bsSplit()), what + ': остальная сводка — как у бота без блока');
+    assert.equal(why.text, undefined, what); assert.match(why.check, /check/, what);
+  }
+  // на странице — запасной вид строки «Счёт бота» (основное правило с хеджем); в журнале сервера — пометка об отброшенном блоке
+  const bad = bsSplit({ check: { ...BS_CHECK, n: -1 } });
+  assert.match(botCheckLine(cleanBotSplit(bad), bsF), /с хеджем до комиссий/);
+  const k = attachBotSplit(JSON.stringify({ listFor: '2026-11-20', days: [] }), JSON.stringify(bad), BS_NOW);
+  assert.equal(k.attached, true); assert.match(k.note, /блок check не того вида — отброшен/);
+  assert.equal('check' in JSON.parse(k.text).bot, false);
+  // остальные поля по-прежнему снимают всю сводку
+  const why = {};
+  assert.equal(cleanBotSplit(bsSplit({ check: BS_CHECK, days: -1 }), why), null); assert.equal(why.text, 'days');
+});
+ok('сводка бота: строка «Счёт бота» под здоровьем — факт, ступень стопа, запасной вид без блока check', () => {
+  const line = botCheckLine(cleanBotSplit(bsSplit({ check: BS_CHECK })), bsF);
+  assert.match(line, /^<div class="h-bot" title="[^"]+"><b>Счёт бота с 16\.11\.2026<\/b> · 44 сделки · к IWM до издержек <span class="neg">-0\.20%<\/span> · после издержек <span class="neg">-0\.27%<\/span> · стоп бота: после 120 сделок — -0\.38% и ниже \(ещё 76\)<\/div>$/);
+  const mid = botCheckLine(cleanBotSplit(bsSplit({ check: { ...BS_CHECK, n: 150, noex: 2 } })), bsF);
+  assert.match(mid, /150 сделок · .* · ещё 2 сделки без доходности IWM дня — не в счёте · стоп бота: -0\.38% и ниже; после 200 сделок — -0\.23% и ниже \(ещё 50\)/);
+  assert.match(botCheckLine(cleanBotSplit(bsSplit({ check: { ...BS_CHECK, n: 250 } })), bsF), /стоп бота: -0\.23% и ниже<\/div>$/);
+  // бот до правки: результат основного правила с ногой хеджа
+  assert.match(botCheckLine(cleanBotSplit(bsSplit()), bsF), /<b>Счёт бота с 16\.11\.2026<\/b> · 11 сделок · с хеджем до комиссий <span class="pos">0\.35%<\/span> · после комиссий <span class="pos">0\.31%<\/span><\/div>$/);
+  // сделок с мерой нет или сводки нет — строки нет
+  assert.equal(botCheckLine(cleanBotSplit(bsSplit({ check: { since: null, n: 0, noex: 0, gross: null, net: null, stages: [] } })), bsF), '');
+  assert.equal(botCheckLine(null, bsF), '');
+  assert.equal(botCheckLine(cleanBotSplit(bsEmpty()), bsF), '');
+  assert.ok(!/NaN|undefined|null/.test(line));
+});
 ok('сводка бота: разметка блока исполняется без браузера — всё из сводки экранируется, пустых и «NaN» ячеек нет', () => {
   const f = {
     esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
@@ -2640,7 +2856,10 @@ ok('сводка бота: разметка блока исполняется б
 });
 ok('сводка бота: страница рисует блок через web/botsplit.js, прячет его без сводки, и сбой блока не трогает таблицу дня', () => {
   const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8'), html = readFileSync(join(ROOT, 'web', 'index.html'), 'utf8');
-  assert.match(app, /import \{ pickBotSplit, botBlockHtml \} from '\.\/botsplit\.js';/);
+  assert.match(app, /import \{ pickBotSplit, botBlockHtml, botCheckLine \} from '\.\/botsplit\.js';/);
+  // строка «Счёт бота» под здоровьем (Б4) — через обёртку: её сбой не убирает блок здоровья
+  assert.match(app, /function botLineSafe\(\) \{\s+try \{ return botCheckLine\(state\.morning\?\.bot, \{ esc, cls, fmtPct, fmtDate, plural \}\); \}\s+catch/);
+  assert.match(app, /\+ '<\/div>' \+ botLineSafe\(\)/);
   assert.match(app, /try \{ best\.bot = pickBotSplit\(got, Date\.now\(\)\); \} catch \{ best\.bot = null; \}/, 'сводка берётся из любого ответа; её сбой не срывает список');
   assert.match(app, /const box = \$\('#m-bot'\);\s+if \(!box\) return;/, 'нет блока в разметке (старая index.html из кэша) — не ошибка');
   assert.match(app, /if \(!b\) \{ box\.hidden = true; box\.innerHTML = ''; return; \}/);
@@ -3378,7 +3597,8 @@ rmSync(NTMP, { recursive: true, force: true });
       const f = fullIdx[`${fm[1]}Q${fm[2]}`];
       if (!f) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
       if (f.status) { res.writeHead(f.status); res.end('busy'); return; }
-      res.writeHead(200, { 'content-type': 'application/x-gzip', ...(f.enc ? { 'content-encoding': 'gzip' } : {}) }); res.end(gzipJ(f.text)); return;
+      if (f.getStatus && req.method === 'GET') { res.writeHead(f.getStatus); res.end('busy'); return; }   // HEAD 200, файл не отдаётся
+      res.writeHead(200, { 'content-type': 'application/x-gzip', ...(f.enc ? { 'content-encoding': 'gzip' } : {}), ...(f.lm ? { 'last-modified': f.lm } : {}) }); res.end(gzipJ(f.text)); return;
     }
     const m = /daily-index\/\d{4}\/QTR\d\/(form|index)\.(\d{4})(\d{2})(\d{2})\.(idx|json)$/.exec(url);
     if (m) {
@@ -3390,6 +3610,7 @@ rmSync(NTMP, { recursive: true, force: true });
     }
     const f = files[url.replace(/^\/Archives\//, '')];
     if (!f) { res.writeHead(404); res.end(); return; }
+    if (f === '500') { res.writeHead(500); res.end('busy'); return; }   // подача не отдаётся (сбой SEC) — уходит в добор
     res.writeHead(200, { 'content-type': 'text/plain' }); res.end(f);
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -3439,16 +3660,40 @@ rmSync(NTMP, { recursive: true, force: true });
       assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB', 'CCC']);
     });
 
-    await okAsync('индекс JSON: настоящий праздник не перезапускает проход и перечиткой не спрашивается', async () => {
+    await okAsync('индекс JSON: настоящий праздник не перезапускает проход; перечитка спрашивает его только дневными файлами', async () => {
       const n0 = hitsJ.length;
-      const r = await runLiveJ('2026-12-09');
+      const r = await runLiveJ('2026-12-09', ['--full-index-fallback']);
       assert.equal(r.code, 0, r.out);
       assert.doesNotMatch(r.out, /был помечен праздником/);
       const s = stJ();
       assert.equal(s.lastDay, '2026-12-08', 'проход не откатился');
+      // ревью #35, Н5-4: праздник по календарю — две пробы дневных файлов за прогон (календарь мог ошибиться), квартальный файл — нет
       const probes = hitsJ.slice(n0).filter(h => /20261126/.test(h));
-      assert.equal(probes.length, 0, `праздник SEC по календарю (26.11) перечиткой не спрашивается — ${probes.join(', ')}`);
+      assert.deepEqual(probes.map(h => h.replace(/^GET .*\//, '')).sort(), ['form.20261126.idx', 'index.20261126.json'], probes.join(', '));
+      assert.equal(hitsJ.slice(n0).filter(h => /full-index/.test(h)).length, 0, 'квартальный файл ради праздника не качается');
+      assert.equal(s.coverage['2026-11-26'].status, 'holiday'); assert.equal(s.coverage['2026-11-26'].error, undefined, 'праздник по календарю — без пометки');
       assert.equal(hitsJ.slice(n0).filter(h => /\.txt$/.test(h)).length, 0, 'пройденные дни заново не качаются');
+    });
+
+    await okAsync('индекс: будний по календарю день без индекса — «праздник» с ошибкой в покрытии и предупреждением, праздник по календарю — без', async () => {
+      startState({ lastDay: '2026-11-25' });
+      const r = await runLiveJ('2026-12-02');
+      assert.equal(r.code, 0, r.out);
+      const s = stJ();
+      assert.equal(s.coverage['2026-11-26'].status, 'holiday'); assert.equal(s.coverage['2026-11-26'].error, undefined);
+      assert.equal(s.coverage['2026-11-27'].status, 'holiday');
+      assert.equal(s.coverage['2026-11-27'].error, 'индекса нет, а SEC по календарю работала');
+      assert.match(r.out, /::warning::\[live\] 2026-11-27: индекса нет, а SEC по календарю работала/);
+      assert.doesNotMatch(r.out, /::warning::\[live\] 2026-11-26/);
+      assert.match(r.out, /2026-11-26: индекса нет, следующий рабочий день его уже не ждёт — праздник SEC/);
+      // календарь ошибся: 26.11 SEC работала, дневные файлы вернулись — перечитка находит день и собирает его
+      jsonDays['2026-11-26'] = JSON.stringify([jrow('4', 555000, '2026-11-26', pathJ(555000, E))]);
+      try {
+        const r2 = await runLiveJ('2026-12-02');
+        assert.equal(r2.code, 0, r2.out);
+        assert.match(r2.out, /2026-11-26: был помечен праздником SEC, а в индексе есть формы 4 \(json/);
+        assert.equal(stJ().coverage['2026-11-26'].status, 'complete');
+      } finally { delete jsonDays['2026-11-26']; }
     });
 
     await okAsync('индекс JSON: перечитка ложного праздника не откатывает lastDay и не качает заново уже собранные дни', async () => {
@@ -3615,6 +3860,117 @@ rmSync(NTMP, { recursive: true, force: true });
         assert.equal(hitsJ.slice(n0).filter(h => /full-index\/2027\/QTR1\/form\.gz$/.test(h)).length, 1, 'квартальный файл запрошен один раз');
       } finally {
         delete fullIdx['2027Q1'];
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('ночная сборка: дневных файлов нет — квартальный индекс, обновлённый за день, идёт в шаг форм; не обновлён или уже пробован — без загрузки; в будни с дневным индексом не трогается', async () => {
+      const mb = await import('./vps/morning-build.mjs');
+      const keep = { j7: jsonDays['2026-12-07'], base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      delete jsonDays['2026-12-07'];
+      const rows7 = [jrow('4', 555000, '2026-12-07', pathJ(555000, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, B))];
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      const W = join(TMP, '..', '.selftest-vps-full');
+      rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
+      // воркер — закрытый порт: после шага форм попытка встаёт на барах, сюда это не относится
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x' });
+      const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
+      try {
+        // файл обновлён в 21:30 ET 07.12: дня в нём ещё может не быть — ждём, файл не качаем (один HEAD)
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 4, 2026'), lm: 'Tue, 08 Dec 2026 02:30:00 GMT' };
+        assert.deepEqual(await mb.fullIndexFresh('2026-12-07'), { fresh: false, at: '2026-12-07T21:30', lm: 'Tue, 08 Dec 2026 02:30:00 GMT' });
+        startState({ lastDay: '2026-12-04' });
+        let n0 = hitsJ.length, ctx = { stage: {}, lastChance: false };
+        let r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false); assert.match(r.why, /ещё не опубликован/);
+        assert.deepEqual(fullHits(n0), ['HEAD']);
+        // обновлён в 22:09 ET, но дня в нём нет (шапка — 04.12): шаг форм пробует один раз, эту версию файла больше не качаем
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 4, 2026'), lm: 'Tue, 08 Dec 2026 03:09:00 GMT' };
+        n0 = hitsJ.length; ctx = { stage: {}, lastChance: false };
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false); assert.deepEqual(fullHits(n0), ['HEAD', 'GET']);
+        assert.equal(ctx.fullTried, 'Tue, 08 Dec 2026 03:09:00 GMT');
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false); assert.match(r.why, /ещё не опубликован/); assert.deepEqual(fullHits(n0), ['HEAD'], 'та же версия файла — не качается');
+        // новая версия файла с днём 07.12: формы дня — по квартальному индексу
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 7, 2026'), lm: 'Tue, 08 Dec 2026 03:19:00 GMT' };
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        const s = stJ();
+        assert.equal(s.coverage['2026-12-07'].status, 'complete', JSON.stringify(s.coverage['2026-12-07']));
+        assert.equal(s.coverage['2026-12-07'].src, 'full');
+        assert.ok(ctx.stage.live, 'шаг форм пройден'); assert.deepEqual(fullHits(n0), ['HEAD', 'GET']);
+        // будний день с дневным индексом: квартальный файл не трогается вовсе
+        startState({ lastDay: '2026-12-07' });
+        n0 = hitsJ.length; ctx = { stage: {}, lastChance: false };
+        r = await mb.attempt(opts, '2026-12-08', ctx);
+        assert.ok(ctx.stage.live); assert.deepEqual(fullHits(n0), [], 'с дневным индексом квартальный не спрашивается');
+        // праздник по календарю: квартальный не спрашивается
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-11-26', { stage: {}, lastChance: false });
+        assert.deepEqual(fullHits(n0), []);
+        // раньше 22:30 ET дня D квартальный не спрашивается даже HEAD: дневной индекс обычно выходит после 22:03 (ревью #36, п. 6)
+        assert.equal(mb.FULL_CHECK_FROM, '22:30');
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2099-12-08', { stage: {}, lastChance: false });
+        assert.equal(r.ok, false); assert.deepEqual(fullHits(n0), [], 'день ещё не дошёл до 22:30 ET — проб квартального нет');
+      } finally {
+        jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4']; rmSync(W, { recursive: true, force: true });
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('ночная сборка (ревью #36, п. 2): по квартальному индексу день собран не полностью — версия не помечается пробованной, отложенные формы добирает следующая попытка; файл не скачался — та же версия ещё раз', async () => {
+      const mb = await import('./vps/morning-build.mjs');
+      // чистое правило: дня в файле нет — версию больше не качаем; не скачался — ещё раз; день разобран с недобором — добираем
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-04', coverage: { '2026-12-07': { status: 'not-published' } } }, '2026-12-07'), 'absent');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-07', coverage: { '2026-12-07': { status: 'holiday', error: 'индекса нет, а SEC по календарю работала' } } }, '2026-12-07'), 'absent');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-04', coverage: { '2026-12-07': { status: 'not-published', error: 'HTTP 500' } } }, '2026-12-07'), 'retry');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-07', coverage: { '2026-12-07': { status: 'partial', indexed: 2, collected: 1, pending: 1 } } }, '2026-12-07'), 'collected');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-04', coverage: {} }, '2026-12-07'), 'absent', 'live.mjs до дня не дошёл');
+      const keep = { j7: jsonDays['2026-12-07'], base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      delete jsonDays['2026-12-07'];
+      const P9 = pathJ(555000, accJ(9));
+      const rows7 = [jrow('4', 555000, '2026-12-07', pathJ(555000, A)), jrow('4', 555000, '2026-12-07', P9)];
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      const W = join(TMP, '..', '.selftest-vps-full2');
+      rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x' });
+      const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
+      try {
+        // день 07.12 в квартальном файле есть, одна подача не отдаётся (500): день разобран с недобором (partial)
+        files[P9] = '500';
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 7, 2026'), lm: 'Tue, 08 Dec 2026 03:19:00 GMT' };
+        startState({ lastDay: '2026-12-04' });
+        let n0 = hitsJ.length, ctx = { stage: {}, lastChance: false };
+        let r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false); assert.match(r.why, /разобран не полностью/);
+        assert.deepEqual(fullHits(n0), ['HEAD', 'GET']);
+        assert.equal(stJ().coverage['2026-12-07'].status, 'partial');
+        assert.equal(ctx.fullTried, undefined, 'версия файла не помечена пробованной');
+        assert.equal(ctx.full, true, 'квартальный путь остаётся'); assert.equal(ctx.stage.index, true, 'индекс второй раз не пробуется');
+        // подача появилась: следующая попытка без новой пробы индекса добирает её
+        files[P9] = f4(accJ(9), 'NNN');
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(stJ().coverage['2026-12-07'].status, 'complete', JSON.stringify(stJ().coverage['2026-12-07']));
+        assert.ok(ctx.stage.live, 'шаг форм пройден');
+        assert.equal(fullHits(n0).filter(h => h === 'HEAD').length, 0, 'HEAD квартального файла второй раз не нужен');
+        // файл не скачался (HEAD 200, GET 500): версия не помечается, следующая попытка качает её снова
+        startState({ lastDay: '2026-12-04' });
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 7, 2026'), lm: 'Tue, 08 Dec 2026 03:29:00 GMT', getStatus: 500 };
+        ctx = { stage: {}, lastChance: false };
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false);
+        assert.equal(ctx.fullTried, undefined, 'сбой загрузки — не «дня в файле нет»'); assert.equal(ctx.full, false); assert.ok(!ctx.stage.index);
+        delete fullIdx['2026Q4'].getStatus;
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.deepEqual(fullHits(n0).slice(0, 2), ['HEAD', 'GET'], 'та же версия файла — снова в шаге форм');
+        assert.ok(ctx.stage.live, 'шаг форм пройден');
+      } finally {
+        jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4']; delete files[P9]; rmSync(W, { recursive: true, force: true });
         for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
       }
     });
@@ -4870,6 +5226,35 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
         const row = JSON.parse(api.calls.morningPuts[0]).days.find(d => d.date === FB).rows.find(r => r.t === 'LOWA');
         for (const k of ['mx', 'val', 'n', 'score', 'main']) assert.deepEqual(row[k], ref[k], `поле ${k}: сервер = полная сборка`);
       } finally { await api.close(); }
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  ok('ревью #36, п. 4: план сервера просит бар D0 у всех кандидатов в класс строк дня, а не только у выбранного', () => {
+    // Сделка в день подачи: класс выбирается по закрытию D. Сервер в 22:03 видит ряды до D−1, GitHub позже — с закрытием D; без бара
+    // D0 у второго класса две сборки могли выбрать разный класс
+    const base = join(ROOT, '.selftest-class-plan');
+    rmSync(base, { recursive: true, force: true }); mkdirSync(join(base, 'state'), { recursive: true });
+    const days = bizDays('2024-01-02', today), FB = days.filter(d => d <= addDaysIso(today, -6)).at(-1);
+    const ser = px => days.map(d => [d, px, px, 1e6]);
+    for (const b of ['SPY', 'IWM']) writePriceCache(base, b, ser(100));
+    writeJson(join(base, 'reference', 'tickers.json'), { 1726173: { ticker: 'BH-A', exchange: 'NYSE', name: 'Biglari Holdings Inc.', all: [['BH-A', 'NYSE'], ['BH', 'NYSE']] } });
+    writeJsonGz(join(base, 'trades', 'live.json.gz'), { v: SHARD_VERSION, amend: [], trades: [
+      T({ acc: 'CL1', cik: 1726173, t: 'BH', sec: 'Class B Common Stock', fdate: FB, tdate: FB, owners: ceo, code: 'P', sh: 3000, px: 361, val: 1083000, own: 1e5 })] });
+    writeJson(join(base, 'state', 'live.json'), { schema: SHARD_VERSION, lastDay: FB, coverage: { [FB]: { status: 'complete', indexed: 1, collected: 1, pending: 0, at: 'x' } } });
+    const plan = () => {
+      execFileSync(process.execPath, [join(ROOT, 'scripts', 'compute.mjs'), '--data', base, '--site', join(base, 'site'), '--only-morning', '--plan', join(base, 'plan.json')], { stdio: 'pipe' });
+      return readJson(join(base, 'plan.json'));
+    };
+    try {
+      // у обоих классов ряды кончаются на D−1 (ветка data в 22:03)
+      writePriceCache(base, 'BH-A', ser(1800).filter(r => r[0] < FB)); writePriceCache(base, 'BH', ser(360).filter(r => r[0] < FB));
+      let p = plan();
+      assert.equal(p.d0, FB);
+      assert.deepEqual(Object.keys(p.bars).sort(), ['BH', 'BH-A'], 'бар D0 — у обоих классов эмитента');
+      // у класса A бар D0 уже есть (прогон GitHub) — он в перекачке, класс B — в докачке
+      writePriceCache(base, 'BH-A', ser(1800));
+      p = plan();
+      assert.deepEqual(Object.keys(p.bars), ['BH']); assert.ok(p.fresh.bars.includes('BH-A'), JSON.stringify(p.fresh));
     } finally { rmSync(base, { recursive: true, force: true }); }
   });
 

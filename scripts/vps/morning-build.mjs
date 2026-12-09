@@ -7,6 +7,7 @@
 //
 // Шаги одной попытки (завершённые шаги в повторе не повторяются; попытки каждые --interval секунд до --until по Нью-Йорку):
 //   1. индекс EDGAR за день D опубликован (form.ГГГГММДД.idx; с 07.12.2026 — index.ГГГГММДД.json)          — нет: ждём; D — праздник SEC: выходим без тревоги
+//      дневных файлов нет, а квартальный full-index обновлён за D (HEAD, Last-Modified ≥ 22:00 ET) — шаг 3 с --full-index-fallback
 //   2. ветка data (анонимный shallow-fetch открытого репозитория)      — в $STATE/repo, каждый раз чистое дерево
 //   3. scripts/live.mjs: формы дня D                                   — SEC с VPS, ~0,2 с на форму
 //   4. бары SPY и IWM за D и открытия дня входа                         — через воркер /bars (Yahoo с адреса VPS не трогаем); перекачиваются всегда
@@ -30,6 +31,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readJson, writeJson, readJsonGz, writeJsonGz, addDaysIso, SEC_UA } from '../lib/util.mjs';
 import { fetchDayIndex, dayIndexUrls, uniqueFilings, edgarBase, SHARD_VERSION, PARSER_REV } from '../lib/edgar.mjs';
+import { fullIndexUrl } from '../lib/fpi.mjs';
 import { FEED, loadFeed, reconcile, mergeFeedRows, feedFormUsable, feedFormStale } from '../lib/feed.mjs';
 import { coverageEntry } from '../lib/livecal.mjs';
 import { nyWall, nyToMs } from '../lib/nytime.mjs';
@@ -111,6 +113,28 @@ export async function indexProbe(day, tries = 1) {
   }
   return av;
 }
+// Запасной источник дня — квартальный full-index SEC (задание 09.12.2026, В5; тот же, что у сборки GitHub: live.mjs --full-index-fallback,
+// lib/edgar.mjs fetchDayIndex). Квартальный файл 3–6 МБ, попытки идут каждые две минуты, поэтому он трогается только когда дневных файлов
+// нет, и сначала — дешёвым HEAD: файл обновлён не раньше FULL_FRESH_AT по Нью-Йорку дня D (SEC обновляет его ≈ 22:09 ET, формы 4 дня
+// принимаются до 22:00) — значит, день в нём уже может быть. Тогда шаг форм идёт с --full-index-fallback; день в файле live.mjs проверяет
+// сам (шапка «Last Data Received» не раньше дня). Версию файла (Last-Modified), с которой день не собрался, второй раз не качаем.
+// В будни с дневным индексом квартальный файл не запрашивается вовсе.
+export const FULL_FRESH_AT = '22:00';
+// Раньше этого часа по Нью-Йорку дня D квартальный файл не спрашиваем даже HEAD: дневной индекс обычно выходит после 22:03, а квартальный
+// путь нужен, только когда дневного явно нет (ревью #36, п. 6: было 22:10 — пробы в обычный вечер, пока дневной ещё не вышел)
+export const FULL_CHECK_FROM = '22:30';
+export async function fullIndexFresh(day) {
+  const [y, m] = day.split('-');
+  try {
+    const r = await fetch(fullIndexUrl(edgarBase(), y, Math.ceil(Number(m) / 3)), { method: 'HEAD', headers: { 'User-Agent': SEC_UA }, signal: AbortSignal.timeout(20000) });
+    if (r.status !== 200) return { fresh: false, why: `HTTP ${r.status}` };
+    const lm = r.headers.get('last-modified'), ms = lm ? Date.parse(lm) : NaN;
+    if (!Number.isFinite(ms)) return { fresh: false, why: 'нет Last-Modified' };
+    const at = nyWall(ms).slice(0, 16);
+    return { fresh: ms >= nyToMs(`${day}T${FULL_FRESH_AT}`), at, lm };
+  } catch (e) { return { fresh: false, why: e.message }; }
+}
+
 // Бюджет шага форм на последней попытке, минут: попытка начинается не раньше 23:28, предел юнита — 23:48, после форм ещё бары и расчёт
 export const LAST_LIVE_BUDGET_MIN = 8;
 
@@ -150,6 +174,17 @@ export function liveVerdict(live, day, code, lastChance = false, nowMs = Date.no
     return { ok: true, partial: true, noFile: pend.length };
   }
   return { ok: true, partial: cov?.status === 'partial' };
+}
+// Шаг форм по квартальному файлу не удался — почему (ревью #36, п. 2). 'absent' — дня в файле нет (live.mjs записал «не опубликован»
+// без ошибки загрузки или «праздник») или live.mjs до дня не дошёл: версию файла больше не качаем. 'retry' — файл не скачался (в
+// coverage текст ошибки): та же версия ещё раз. 'collected' — день из файла разобран, формы добираются (partial): индекс и квартальный
+// путь остаются, следующая попытка добирает отложенные формы; до правки любой неуспех считался «дня в файле нет», и недобор не
+// добирался до последней попытки.
+export function fullDayVerdict(live, day) {
+  const cov = live?.coverage?.[day];
+  if (cov?.status === 'holiday' || (cov?.status === 'not-published' && !cov.error)) return 'absent';
+  if (live?.lastDay >= day) return 'collected';
+  return cov?.error ? 'retry' : 'absent';
 }
 // Когда сборка перестаёт ждать подачу с ответом «нет файла» и идёт дальше с неполным покрытием: SEC ответила так не меньше
 // NO_FILE_TRIES проходов подряд (nf в state.pending; сбой сети счёт обнуляет), таких подач не больше NO_FILE_MAX и с первого прохода
@@ -275,7 +310,16 @@ export async function attempt(opts, day, ctx) {
 
   if (!opts.noIndexCheck && !st.index) {
     // На последней попытке один таймаут ничего не решает: до трёх проб, прежде чем считать, что SEC не отвечает
-    const av = await indexProbe(day, ctx.lastChance ? 3 : 1);
+    let av = await indexProbe(day, ctx.lastChance ? 3 : 1);
+    if (av === false && !isSecClosed(day) && Date.now() >= nyToMs(`${day}T${FULL_CHECK_FROM}`)) {
+      // дневных файлов нет (с 08.12.2026 SEC закрывала их на дни): квартальный индекс, если он уже обновлён за день и эту его версию ещё
+      // не пробовали
+      const fr = await fullIndexFresh(day);
+      if (fr.fresh && fr.lm !== ctx.fullTried) {
+        ctx.full = true; ctx.fullLm = fr.lm; av = true;
+        log(`дневного индекса за ${day} нет — квартальный индекс обновлён ${fr.at} ET: формы дня — по нему`);
+      } else log(`дневного индекса за ${day} нет, квартальный ${fr.fresh ? `(${fr.at} ET) уже пробовали — дня в нём нет` : `ещё не обновлён${fr.at ? ` (${fr.at} ET)` : fr.why ? ` (${fr.why})` : ''}`}`);
+    }
     if (av === false && !ctx.lastChance) return fail(`индекс EDGAR за ${day} ещё не опубликован`);
     if (av !== true && ctx.lastChance) {
       // До последней попытки ждём индекс. На последней, если лента накопила подачи дня, — список по ленте: хуже индекса, но лучше тишины.
@@ -307,13 +351,23 @@ export async function attempt(opts, day, ctx) {
     // Последняя попытка: шаг форм не должен съесть время до предела юнита (23:48) — короткий бюджет и один повтор запроса; что не
     // успело, уходит в недобор (день partial) или заменяется списком по ленте ниже
     const budget = ctx.lastChance ? ['--time-budget-min', String(LAST_LIVE_BUDGET_MIN), '--retries', '1'] : ['--time-budget-min', '25'];
-    const code = await node('scripts/live.mjs', ['--data', opts.data, ...budget, '--reread-budget-min', '0', ...(opts.noFeed ? [] : ['--feed-dir', opts.feedDir])], { env });
+    const code = await node('scripts/live.mjs', ['--data', opts.data, ...budget, '--reread-budget-min', '0', ...(opts.noFeed ? [] : ['--feed-dir', opts.feedDir]),
+      ...(ctx.full ? ['--full-index-fallback'] : [])], { env });
     // Подачи индекса, которые не скачались, — из журнала ленты (там они уже разобраны)
     if (!opts.noFeed) {
       try { const n = feedFillPending(opts, day, { lastChance: ctx.lastChance }); if (n) log(`из журнала ленты взято ${n} подач индекса, которые не удалось скачать`); }
       catch (e) { log('журнал ленты: добор не удался (не критично):', e.message); }
     }
-    const v = liveVerdict(readJson(join(opts.data, 'state', 'live.json'), {}), day, code, ctx.lastChance);
+    const liveState = readJson(join(opts.data, 'state', 'live.json'), {});
+    const v = liveVerdict(liveState, day, code, ctx.lastChance);
+    if (!v.ok && ctx.full) {
+      const fv = fullDayVerdict(liveState, day);
+      // дня в квартальном файле нет: эту версию файла больше не качаем, ждём следующую или дневные файлы
+      if (fv === 'absent') { ctx.fullTried = ctx.fullLm; ctx.full = false; st.index = false; }
+      // файл не скачался: та же версия — в следующей попытке, после новой пробы дневных файлов
+      else if (fv === 'retry') { ctx.full = false; st.index = false; }
+      // день в файле был, формы добираются (partial) — ctx.full и st.index остаются: следующая попытка добирает отложенные формы
+    }
     if (v.ok) {
       if (v.noFile) log(`по ${v.noFile} подачам индекса SEC раз за разом отвечает «нет файла» (не меньше ${NO_FILE_TRIES} проходов и ${NO_FILE_WAIT_MIN} минут), в журнале ленты их нет — идём дальше с неполным покрытием`);
       else if (v.partial) log('индекс разобран не полностью — последняя попытка, идём как есть (недобор виден в coverage)');

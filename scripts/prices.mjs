@@ -20,7 +20,7 @@ import { fetchTickerRef } from './lib/edgar.mjs';
 import { OPENS_FROM, OPENS_BENCH, readOpens, writeOpens, pickOpens, mergeOpens, dailyQueue, latestFilingDays, volumesOf } from './lib/opens.mjs';
 import { fetchYahooDaily, fetchStooqDaily, readPriceCache, writePriceCache, hasPriceCache, listedThrough, cachedTail } from './lib/prices.mjs';
 import { fetchSymbolRanges, writeSymbolRanges, loadSymbolRanges } from './lib/symbols.mjs';
-import { loadAllTrades, loadTickerRef, resolveTicker, issuerCategory, plausibleTicker, exchangeCounts } from './lib/universe.mjs';
+import { loadAllTrades, loadTickerRef, resolveTicker, classFetchTickers, issuerCategory, plausibleTicker, exchangeCounts } from './lib/universe.mjs';
 import { openBarDay, dropOpenBars } from './lib/session.mjs';
 import { nyWall } from './lib/nytime.mjs';
 import { join } from 'node:path';
@@ -78,11 +78,16 @@ for (const r of trades) {
   if (issuerCategory(r, ref, symRanges) === 'otc') continue;
   const t = resolveTicker(r, ref);
   if (!plausibleTicker(t)) continue;
-  const e = all.get(t) ?? { recent: false, fd: [], last: '' };
-  if (r.fdate >= recentCut) e.recent = true;
-  if (r.fdate > e.last) e.last = r.fdate;
-  if (r.fdate >= OPENS_FROM) e.fd.push(r.fdate);   // для отбора дней входа D+1
-  all.set(t, e);
+  // у эмитента с несколькими листингами класс строки выбирает compute по закрытию дня сделки (lib/universe.mjs, resolveClass;
+  // задание 09.12.2026, Б1): нужны ряды всех его обыкновенных листингов, а не только первого из справочника
+  for (const x of [t, ...classFetchTickers(r, ref, symRanges)]) {
+    if (!plausibleTicker(x)) continue;
+    const e = all.get(x) ?? { recent: false, fd: [], last: '' };
+    if (r.fdate >= recentCut) e.recent = true;
+    if (r.fdate > e.last) e.last = r.fdate;
+    if (r.fdate >= OPENS_FROM) e.fd.push(r.fdate);   // для отбора дней входа D+1
+    all.set(x, e);
+  }
 }
 
 // SPY — общий бенчмарк, IWM — бенчмарк для small/micro (без него альфа завышается почти

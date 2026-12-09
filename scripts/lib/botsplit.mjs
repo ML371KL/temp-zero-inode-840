@@ -34,7 +34,7 @@ export function attachBotSplit(morningText, splitText, nowMs = Date.now()) {
     const after = JSON.parse(text);
     const { bot, ...rest } = after;
     if (JSON.stringify(rest) !== JSON.stringify(before) || JSON.stringify(bot) !== JSON.stringify(clean)) return keep('после вставки список изменился — вставка отменена');
-    return { text, attached: true, note: `сводка бота приложена: живых дней ${clean.days}, сделок ${clean.total.n}, собрана ${clean.built}` };
+    return { text, attached: true, note: `сводка бота приложена: живых дней ${clean.days}, сделок ${clean.total.n}, собрана ${clean.built}${why.check ? `; ${why.check}` : ''}` };
   } catch (e) {
     return keep('сводка бота не приложена: ' + (e?.message ?? e));
   }
