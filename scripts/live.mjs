@@ -5,7 +5,7 @@
 //
 // Покрытие (контракт для витрины, письма и сторожа — менять только вместе с ними):
 //   state.coverage = { "ГГГГ-ММ-ДД": { status, indexed, collected, pending, at } } за последние 40 дней подачи;
-//   status ∈ complete | partial | holiday | not-published; indexed — уникальные подачи Form 4/4A в form.idx,
+//   status ∈ complete | partial | holiday | not-published; indexed — уникальные подачи Form 4/4A дневного индекса (form.idx; с 07.12.2026 — index.json),
 //   collected — разобранные, pending — ждут добора, at — когда день закрыт (UTC). Необязательные: gone, error,
 //   fromFeed (сколько из collected взято из журнала ленты, а не скачано, — только сборка на сервере).
 //
@@ -240,6 +240,29 @@ function save() {
   }, true);
 }
 
+// С 07.12.2026 SEC выкладывает дневной индекс только в JSON (lib/edgar.mjs, fetchDayIndex). Код до правки его не видел, и прогон с датой
+// следующих суток помечал будний день «праздником SEC» (missingIndexVerdict): формы дня в историю не попадали, а сам такой день больше не
+// перечитывался. Поэтому будний «праздник» последних REDO_HOLIDAY_DAYS дней спрашиваем снова (у настоящего праздника — две пробы 403
+// хранилища за прогон): индекс есть — проход новых дней начинается с самого раннего такого дня. Уже пройденные дни после него проходят
+// заново — строки добавляются по ключу без дублей, недостающее докачивается.
+const REDO_HOLIDAY_DAYS = Number(argVal('--redo-holiday-days', '21'));
+async function redoFalseHolidays() {
+  const since = addDaysIso(today, -REDO_HOLIDAY_DAYS);
+  const cands = Object.keys(coverage).filter(d => coverage[d]?.status === 'holiday' && !isWeekend(d) && d >= since && d < day).sort();
+  for (const d of cands) {
+    if (overBudget() || secBlocked) return;
+    let r;
+    try { r = await fetchDayIndex(d, { retries: RETRIES }); }
+    catch (e) { console.log(`[live] ${d}: проверка «праздника SEC» не удалась (${String(e.message ?? e)}) — в следующем прогоне`); return; }
+    if (!r.entries) continue;
+    console.log(`[live] ${d}: был помечен праздником SEC, а индекс есть (${r.source}, строк ${r.entries.length}) — проход новых дней начинаю с него (был с ${day})`);
+    delete coverage[d];
+    day = d;
+    lastCompleted = addDaysIso(d, -1);
+    return;
+  }
+}
+
 async function run() {
   // ---------- 1. добор отложенных подач прошлых прогонов ----------
   let picked = 0, still = 0;
@@ -278,13 +301,16 @@ async function run() {
     console.log(`[live] перечитаны подачи с датой в поясе: ${fixed} из ${badAcc.size}${failed ? `, не удалось ${failed}` : ''}`);
   }
 
+  // ---------- 2а. будний день, помеченный праздником SEC, у которого индекс всё же есть ----------
+  await redoFalseHolidays();
+
   // ---------- 3. новые дни ----------
   outer:
   while (day <= today && !secBlocked) {
     if (isWeekend(day)) { lastCompleted = day; day = addDaysIso(day, 1); continue; }
-    let entries, fpi;
+    let entries, fpi, source;
     try {
-      ({ entries, fpi } = await fetchDayIndex(day, { retries: RETRIES }));
+      ({ entries, fpi, source } = await fetchDayIndex(day, { retries: RETRIES }));
     } catch (e) {
       // Индекс не скачался после всех повторов. Прошлый день не помечаем пройденным — следующий прогон
       // спросит снова; что собрано до этого, сохраняется.
@@ -360,7 +386,7 @@ async function run() {
     lastCompleted = day;
     daysDone++;
     if (daysDone % 5 === 0) save();
-    console.log(`[live] ${day}: ${filings.length} подач (${entries.length} строк индекса), собрано ${collected}${fromFeed ? ` (из журнала ленты ${fromFeed}, скачано ${collected - fromFeed})` : ''}, ждут ${pendingCount(day)}, всего строк ${byKey.size}`);
+    console.log(`[live] ${day}: ${filings.length} подач (${entries.length} строк индекса${source === 'json' ? ' JSON' : ''}), собрано ${collected}${fromFeed ? ` (из журнала ленты ${fromFeed}, скачано ${collected - fromFeed})` : ''}, ждут ${pendingCount(day)}, всего строк ${byKey.size}`);
     if (budgetHit) break outer;
     day = addDaysIso(day, 1);
   }

@@ -7,7 +7,7 @@
 import { politeFetch, parseTsv, secDate, num, isIsoDate } from './util.mjs';
 import { zipExtract } from './zip.mjs';
 import { rowFootnoteFlags, holdingFootnoteFlags, fnIds } from './footnotes.mjs';
-import { parseFpiIdx } from './fpi.mjs';
+import { parseFpiIdx, FPI_FORM_RE } from './fpi.mjs';
 
 export const SHARD_VERSION = 3;
 // Ревизия разбора уже собранных строк (сноски, даты). Рост номера НЕ сбрасывает шард и не задерживает
@@ -296,16 +296,48 @@ export function uniqueFilings(entries) {
 // Корень архива EDGAR. Переопределяется только самотестами (EDGAR_BASE — локальный сервер).
 export const edgarBase = () => process.env.EDGAR_BASE ?? 'https://www.sec.gov';
 
-// Дневной индекс. entries === null — файла нет (праздник или ещё не вышел: SEC отвечает 403 хранилища).
-// Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и «не достучались» — разные вещи.
-export async function fetchDayIndex(iso, { retries = 4 } = {}) {
+// Дневной индекс SEC: до 04.12.2026 — form.ГГГГММДД.idx; с 07.12.2026 SEC выкладывает только index.ГГГГММДД.json — массив подач
+// { cik, companyName, formType, dateFiled, fileName, url } с теми же строками, что form.idx (по строке на эмитента и на каждого
+// подателя; за 07–08.12 — 1 201 и 1 249 строк форм 4 и 4/A, 580 и 598 подач; в .idx за 04.12 — 1 087 и 526). Без .json прогон с датой следующих суток помечал будний
+// день «праздником SEC» (livecal.mjs, missingIndexVerdict), и его формы в историю не попадали.
+export function dayIndexUrls(iso) {
   const [y, m, d] = iso.split('-');
-  const qtr = 'QTR' + Math.ceil(Number(m) / 3);
-  const url = `${edgarBase()}/Archives/edgar/daily-index/${y}/${qtr}/form.${y}${m}${d}.idx`;
-  const { status, body } = await politeFetch(url, { as: 'text', retries });
-  if (!body) return { status, entries: null };
+  const dir = `${edgarBase()}/Archives/edgar/daily-index/${y}/QTR${Math.ceil(Number(m) / 3)}`;
+  return { idx: `${dir}/form.${y}${m}${d}.idx`, json: `${dir}/index.${y}${m}${d}.json` };
+}
+const DAY_IDX_PATH_RE = /^edgar\/data\/\S+\.txt$/;
+// Разбор index.ГГГГММДД.json -> те же { entries, fpi }, что parseFormIdx и parseFpiIdx дают по form.idx. Не тот вид (не массив, строки без
+// formType/fileName) или ни одной формы 4 — исключение, а не «пустой день»: такой ответ не должен закрыть день полным с нулём подач
+// (для прогона это «индекс не скачался» — день не пройден, следующий прогон спросит снова).
+export function parseDayIndexJson(text) {
+  let rows;
+  try { rows = JSON.parse(text); } catch (e) { throw new Error(`дневной индекс JSON не разобран: ${e.message}`); }
+  if (!Array.isArray(rows)) throw new Error('дневной индекс JSON не того вида: не массив');
+  const entries = [], fpi = [];
+  for (const r of rows) {
+    if (!r || typeof r.formType !== 'string' || typeof r.fileName !== 'string') throw new Error('дневной индекс JSON не того вида: строка без formType/fileName');
+    const form = r.formType.trim(), path = r.fileName.trim(), cik = Number(r.cik);
+    if (!Number.isInteger(cik) || cik <= 0 || cik >= 1e10) continue;
+    if ((form === '4' || form === '4/A') && DAY_IDX_PATH_RE.test(path)) entries.push({ form, cik, path, acc: accOfPath(path) });
+    else if (FPI_FORM_RE.test(form)) {
+      const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(String(r.dateFiled ?? '').trim());
+      if (m) fpi.push({ cik, date: `${m[1]}-${m[2]}-${m[3]}` });
+    }
+  }
+  if (!entries.length) throw new Error(`дневной индекс JSON без единой формы 4 (строк ${rows.length})`);
+  return { entries, fpi };
+}
+
+// Дневной индекс. entries === null — файла нет ни в .idx, ни в .json (праздник или ещё не вышел: SEC отвечает 403 хранилища).
+// Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и «не достучались» — разные вещи. source — 'idx' | 'json'.
+export async function fetchDayIndex(iso, { retries = 4 } = {}) {
+  const urls = dayIndexUrls(iso);
+  const { status, body } = await politeFetch(urls.idx, { as: 'text', retries });
   // fpi — строки того же индекса с отчётами иностранных частных эмитентов (20-F, 40-F, 6-K): справочник lib/fpi.mjs
-  return { status, entries: parseFormIdx(body), fpi: parseFpiIdx(body) };
+  if (body) return { status, source: 'idx', entries: parseFormIdx(body), fpi: parseFpiIdx(body) };
+  const j = await politeFetch(urls.json, { as: 'text', retries });
+  if (!j.body) return { status: j.status, entries: null };
+  return { status: j.status, source: 'json', ...parseDayIndexJson(j.body) };
 }
 
 // ---- Парсер XML Form 4 ----
