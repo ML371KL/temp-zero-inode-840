@@ -8,7 +8,7 @@
 //   status ∈ complete | partial | holiday | not-published; indexed — уникальные подачи Form 4/4A дневного индекса (form.idx; с 07.12.2026 — index.json),
 //   collected — разобранные, pending — ждут добора, at — когда день закрыт (UTC). Необязательные: gone, error,
 //   fromFeed (сколько из collected взято из журнала ленты, а не скачано, — только сборка на сервере), bad (сколько строк индекса JSON
-//   не того вида пропущено).
+//   не того вида пропущено), src (откуда индекс дня, если не из form.idx: json — index.ГГГГММДД.json, full — квартальный full-index).
 //
 // Сбои сети не роняют прогон (до 11.2026 исключение на пробе индекса следующего дня роняло весь
 // daily.yml до сборки и письма — 28.10.2026): день ≥ сегодня−1 — «ещё не вышел», стоп; прошлый день —
@@ -34,6 +34,11 @@ const today = argVal('--today', isoToday());   // --today — только дл�
 // Начальное наполнение справочника отчётов иностранных эмитентов (lib/fpi.mjs) из квартальных полных индексов SEC. Флаг передаёт
 // только ежедневная сборка GitHub: ночная сборка на сервере полные индексы не качает (её ждёт список), а дни подачи дописывают обе.
 const FPI_FILL = args.includes('--fpi-fill');
+// Запасной источник дневного индекса — квартальный full-index (lib/edgar.mjs, fetchDayIndex): с 08.12.2026 SEC закрыла дневные файлы
+// (403), а квартальный индекс обновляет каждую ночь. Флаг передаёт только сборка GitHub (daily.yml, backfill.yml); спрашивается он только
+// для прошедших дней (день < сегодня по UTC): у сегодняшнего дня строк в нём ещё нет, а качать 3–6 МБ впустую незачем.
+const FULL_FALLBACK = args.includes('--full-index-fallback');
+const idxOpts = d => ({ retries: RETRIES, fullFallback: FULL_FALLBACK && d < today });
 const started = Date.now();
 const nowIso = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const overBudget = () => Date.now() - started > BUDGET_MS;
@@ -288,9 +293,9 @@ async function collectDay(d, { entries, fpi, source, bad = 0 }) {
     }
     console.log(`[live] ${d}: «нет файла» по ${noFile.length} подачам индекса — повтор в конце прохода вернул ${back}, в доборе ${noFile.length - back}`);
   }
-  coverage[d] = { indexed: filings.length, collected, ...(gone ? { gone } : {}), ...(fromFeed ? { fromFeed } : {}), ...(bad ? { bad } : {}), at: nowIso(), ...(secBlocked ? { error: 'лимит SEC' } : {}) };
+  coverage[d] = { indexed: filings.length, collected, ...(gone ? { gone } : {}), ...(fromFeed ? { fromFeed } : {}), ...(bad ? { bad } : {}), ...(source && source !== 'idx' ? { src: source } : {}), at: nowIso(), ...(secBlocked ? { error: 'лимит SEC' } : {}) };
   settle(d);
-  console.log(`[live] ${d}: ${filings.length} подач (${entries.length} строк индекса${source === 'json' ? ' JSON' : ''}${bad ? `, строк не того вида пропущено ${bad}` : ''}), собрано ${collected}${fromFeed ? ` (из журнала ленты ${fromFeed}, скачано ${collected - fromFeed})` : ''}, ждут ${pendingCount(d)}, всего строк ${byKey.size}`);
+  console.log(`[live] ${d}: ${filings.length} подач (${entries.length} строк индекса${source === 'json' ? ' JSON' : source === 'full' ? ' квартального' : ''}${bad ? `, строк не того вида пропущено ${bad}` : ''}), собрано ${collected}${fromFeed ? ` (из журнала ленты ${fromFeed}, скачано ${collected - fromFeed})` : ''}, ждут ${pendingCount(d)}, всего строк ${byKey.size}`);
   return budgetHit;
 }
 
@@ -310,7 +315,7 @@ async function redoFalseHolidays() {
   for (const d of cands) {
     if (overBudget() || secBlocked) return;
     let r;
-    try { r = await fetchDayIndex(d, { retries: Math.min(RETRIES, 1) }); }
+    try { r = await fetchDayIndex(d, { ...idxOpts(d), retries: Math.min(RETRIES, 1) }); }
     catch (e) { console.log(`[live] ${d}: повторная проба индекса не удалась (${String(e.message ?? e)}) — в следующем прогоне`); continue; }
     if (!r.entries?.length) continue;
     const was = coverage[d].status === 'holiday' ? 'был помечен праздником SEC' : 'был закрыт пустым';
@@ -365,7 +370,7 @@ async function run() {
     if (isWeekend(day)) { lastCompleted = day; day = addDaysIso(day, 1); continue; }
     let entries, fpi, source, bad;
     try {
-      ({ entries, fpi, source, bad } = await fetchDayIndex(day, { retries: RETRIES }));
+      ({ entries, fpi, source, bad } = await fetchDayIndex(day, idxOpts(day)));
     } catch (e) {
       // Индекс не скачался после всех повторов. Прошлый день не помечаем пройденным — следующий прогон
       // спросит снова; что собрано до этого, сохраняется.
@@ -379,7 +384,7 @@ async function run() {
     if (!entries) {
       let nextHas = null;
       if (shouldProbeNext(day, today)) {
-        try { nextHas = !!(await fetchDayIndex(nextWeekday(day), { retries: RETRIES })).entries; } catch { nextHas = null; }
+        try { nextHas = !!(await fetchDayIndex(nextWeekday(day), idxOpts(nextWeekday(day)))).entries; } catch { nextHas = null; }
       }
       const verdict = missingIndexVerdict(day, today, nextHas);
       if (verdict === 'not-published') {
@@ -437,7 +442,7 @@ async function run() {
     while (d >= from && Date.now() - rStart < REREAD_BUDGET_MS && !overBudget() && !secBlocked) {
       if (isWeekend(d)) { d = addDaysIso(d, -1); rr.cursor = d; continue; }
       let entries = null, fpi = null;
-      try { ({ entries, fpi } = await fetchDayIndex(d, { retries: RETRIES })); } catch (e) { console.log(`[live] перечитывание: ${d} — ${e.message}, продолжу позже`); break; }
+      try { ({ entries, fpi } = await fetchDayIndex(d, idxOpts(d))); } catch (e) { console.log(`[live] перечитывание: ${d} — ${e.message}, продолжу позже`); break; }
       if (entries) {
         if (absorbFpiForms(fpiRef, fpi, d)) fpiDirty = true;
         const paths = new Map();

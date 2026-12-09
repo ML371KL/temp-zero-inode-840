@@ -3266,12 +3266,17 @@ rmSync(NTMP, { recursive: true, force: true });
 // С 07.12.2026 SEC не выкладывает form.ГГГГММДД.idx — только index.ГГГГММДД.json. Без чтения JSON сборка видела «индекс не вышел», а прогон
 // с датой следующих суток помечал будний день праздником SEC: формы дня терялись, контур B молчал (справочник «не годен»).
 {
-  const { parseDayIndexJson, dayIndexUrls, fetchDayIndex, PARSER_REV } = await import('./lib/edgar.mjs');
+  const { parseDayIndexJson, dayIndexUrls, fetchDayIndex, fullIndexLastDay, parseFullIndexDay, uniqueFilings: uniqJ, PARSER_REV } = await import('./lib/edgar.mjs');
+  const { gzipSync: gzipJ } = await import('node:zlib');
   const { parseFpiIdx } = await import('./lib/fpi.mjs');
   const jrow = (form, cik, day, path) => ({ cik: String(cik), companyName: `CO ${cik}`, formType: form, dateFiled: day.replace(/-/g, ''), fileName: path,
     url: `http://www.sec.gov/Archives/${path.replace(/\.txt$/, '-index.htm')}` });
   const idxText = rows => ['Form Type   Company Name   CIK   Date Filed   File Name', '-'.repeat(80),
     ...rows.map(r => `${r.formType.padEnd(17)}${r.companyName.padEnd(62)}${String(r.cik).padEnd(12)}${r.dateFiled}    ${r.fileName}`)].join('\n');
+  // Квартальный full-index — как у SEC: шапка с «Last Data Received», даты с дефисами, хвостовые пробелы
+  const fullText = (rows, last = 'December 8, 2026') => ['Description:           Master Index of EDGAR Dissemination Feed by Form Type',
+    ...(last ? [`Last Data Received:    ${last}`] : []), 'Comments:              webmaster@sec.gov', '', '', 'Form Type   Company Name   CIK   Date Filed  File Name', '-'.repeat(120),
+    ...rows.map(r => `${r.formType.padEnd(17)}${r.companyName.padEnd(62)}${String(r.cik).padEnd(12)}${r.dateFiled.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')}  ${r.fileName}    `)].join('\n');
 
   ok('индекс JSON: формы 4 и отчёты иностранных эмитентов — те же, что form.idx с теми же строками', () => {
     const rows = [jrow('4', 1269019, '2026-12-08', 'edgar/data/1269019/0000000009-26-000001.txt'), jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt'),
@@ -3318,6 +3323,21 @@ rmSync(NTMP, { recursive: true, force: true });
     assert.match(dayIndexUrls('2027-01-04').json, /\/2027\/QTR1\/index\.20270104\.json$/);
   });
 
+  ok('квартальный индекс: день по «Date Filed», шапка «Last Data Received» — те же строки, что дал бы дневной индекс', () => {
+    const d7 = [jrow('4', 1269019, '2026-12-07', 'edgar/data/1269019/0000000009-26-000001.txt'), jrow('4', 555000, '2026-12-07', 'edgar/data/555000/0000000009-26-000001.txt'),
+      jrow('4/A', 555001, '2026-12-07', 'edgar/data/555001/0000000009-26-000002.txt'), jrow('6-K', 808439, '2026-12-07', 'edgar/data/808439/0001178913-26-005594.txt')];
+    const other = [jrow('4', 555002, '2026-12-08', 'edgar/data/555002/0000000009-26-000003.txt'), jrow('4', 555003, '2026-12-04', 'edgar/data/555003/0000000009-26-000004.txt'),
+      jrow('8-K', 2488, '2026-12-07', 'edgar/data/2488/0000002488-26-000223.txt')];
+    const t = fullText([...other.slice(0, 1), ...d7, ...other.slice(1)]);
+    assert.equal(fullIndexLastDay(t), '2026-12-08');
+    const r = parseFullIndexDay(t, '2026-12-07');
+    assert.deepEqual(r.entries, parseFormIdx(idxText(d7)), 'строки формы 4 дня — как из дневного form.idx');
+    assert.deepEqual(r.fpi, [{ cik: 808439, date: '2026-12-07' }]);
+    assert.equal(parseFullIndexDay(t, '2026-12-09'), null, 'день позже «Last Data Received» — индекса ещё нет');
+    assert.equal(parseFullIndexDay(t, '2026-12-05'), null, 'выходной без строк — индекса нет');
+    assert.deepEqual(parseFullIndexDay(fullText(d7, null), '2026-12-07').entries.length, 3, 'без шапки — по строкам');
+  });
+
   // ---------- сквозной прогон live.mjs и проба индекса ночной сборки против подставного EDGAR ----------
   const CT = join(ROOT, '.selftest-dayjson');
   rmSync(CT, { recursive: true, force: true });
@@ -3345,9 +3365,16 @@ rmSync(NTMP, { recursive: true, force: true });
     '2026-12-08': JSON.stringify([jrow('4', 555000, '2026-12-08', pathJ(555000, C))]),
   };
   const hitsJ = [];
+  const fullIdx = {};   // 'ГГГГQn' -> { text, enc } — квартальный full-index (enc: транспорт отдаёт с Content-Encoding gzip)
   const server = createServer((req, res) => {
     const url = decodeURIComponent(req.url);
     hitsJ.push(`${req.method} ${url}`);
+    const fm = /full-index\/(\d{4})\/QTR(\d)\/form\.gz$/.exec(url);
+    if (fm) {
+      const f = fullIdx[`${fm[1]}Q${fm[2]}`];
+      if (!f) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
+      res.writeHead(200, { 'content-type': 'application/x-gzip', ...(f.enc ? { 'content-encoding': 'gzip' } : {}) }); res.end(gzipJ(f.text)); return;
+    }
     const m = /daily-index\/\d{4}\/QTR\d\/(form|index)\.(\d{4})(\d{2})(\d{2})\.(idx|json)$/.exec(url);
     if (m) {
       const day = `${m[2]}-${m[3]}-${m[4]}`;
@@ -3362,8 +3389,8 @@ rmSync(NTMP, { recursive: true, force: true });
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const runLiveJ = todayIso => new Promise(resolve => execFile(process.execPath,
-    [join(ROOT, 'scripts', 'live.mjs'), '--data', CT, '--today', todayIso, '--retries', '1', '--time-budget-min', '5', '--reread-budget-min', '1'],
+  const runLiveJ = (todayIso, extra = []) => new Promise(resolve => execFile(process.execPath,
+    [join(ROOT, 'scripts', 'live.mjs'), '--data', CT, '--today', todayIso, '--retries', '1', '--time-budget-min', '5', '--reread-budget-min', '1', ...extra],
     { encoding: 'utf8', env: { ...process.env, EDGAR_BASE: base, POLITE_BACKOFF_MS: '5' } },
     (err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0, out: stdout + stderr })));
   const stJ = () => JSON.parse(readFileSync(join(CT, 'state', 'live.json'), 'utf8'));
@@ -3506,6 +3533,53 @@ rmSync(NTMP, { recursive: true, force: true });
       } finally {
         delete idxDays['2026-12-02']; delete jsonDays['2026-12-02']; delete jsonDays['2026-12-03']; delete jsonDays['2026-12-04'];
         for (const [k, v] of [['EDGAR_BASE', prev.base], ['POLITE_BACKOFF_MS', prev.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('запасной квартальный индекс: дневных файлов нет — 07.12 и 08.12 собраны по квартальному, файл качается один раз за прогон', async () => {
+      const keep = { j7: jsonDays['2026-12-07'], j8: jsonDays['2026-12-08'] };
+      delete jsonDays['2026-12-07']; delete jsonDays['2026-12-08'];
+      fullIdx['2026Q4'] = { text: fullText([jrow('4', 1269019, '2026-12-07', pathJ(1269019, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, A)),
+        jrow('4', 555000, '2026-12-07', pathJ(555000, B)), jrow('6-K', 808439, '2026-12-07', 'edgar/data/808439/0001178913-26-005594.txt'),
+        jrow('4', 555000, '2026-12-08', pathJ(555000, C))]) };
+      try {
+        startState({ lastDay: '2026-12-06' });
+        const r0 = await runLiveJ('2026-12-09');   // без флага (ночная сборка на сервере) квартальный индекс не спрашивается — как до правки
+        assert.equal(r0.code, 0, r0.out);
+        assert.equal(stJ().coverage['2026-12-07'].status, 'holiday', 'без флага 07.12 — «праздник», как в ветке data после 08.12');
+        assert.equal(hitsJ.filter(h => /full-index/.test(h)).length, 0, 'без флага квартальный файл не качается');
+        const n0 = hitsJ.length;
+        const r = await runLiveJ('2026-12-09', ['--full-index-fallback']);   // тот же state: 08.12 — основным проходом, 07.12 — перечиткой
+        assert.equal(r.code, 0, r.out);
+        assert.match(r.out, /2026-12-07: был помечен праздником SEC, а в индексе есть формы 4 \(full/);
+        const s = stJ();
+        assert.equal(s.coverage['2026-12-07'].status, 'complete', JSON.stringify(s.coverage));
+        assert.equal(s.coverage['2026-12-07'].src, 'full');
+        assert.equal(s.coverage['2026-12-07'].indexed, 2);
+        assert.equal(s.coverage['2026-12-08'].status, 'complete');
+        assert.equal(s.coverage['2026-12-09'].status, 'not-published', 'дня позже «Last Data Received» нет — ждём');
+        assert.equal(s.lastDay, '2026-12-08');
+        assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB', 'CCC']);
+        assert.match(r.out, /строк индекса квартального/);
+        assert.equal(hitsJ.slice(n0).filter(h => /full-index\/2026\/QTR4\/form\.gz$/.test(h)).length, 1, 'квартальный файл — один раз за прогон');
+        const fpiRef = JSON.parse(readFileSync(join(CT, 'reference', 'fpi-forms.json'), 'utf8'));
+        assert.equal(fpiRef.ciks['808439'], '2026-12-07', '6-K из квартального индекса — в справочнике');
+      } finally { jsonDays['2026-12-07'] = keep.j7; jsonDays['2026-12-08'] = keep.j8; delete fullIdx['2026Q4']; }
+    });
+
+    await okAsync('запасной квартальный индекс отдан с Content-Encoding gzip (транспорт распаковал сам) — читается так же', async () => {
+      const keep = { j7: jsonDays['2026-12-07'], base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      delete jsonDays['2026-12-07'];
+      fullIdx['2026Q4'] = { enc: true, text: fullText([jrow('4', 555000, '2026-12-07', pathJ(555000, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, B))]) };
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      try {
+        assert.equal((await fetchDayIndex('2026-12-07', { retries: 0 })).entries, null, 'без fullFallback квартальный не спрашивается');
+        const r = await fetchDayIndex('2026-12-07', { retries: 0, fullFallback: true });
+        assert.equal(r.source, 'full');
+        assert.equal(uniqJ(r.entries).length, 2);
+      } finally {
+        jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4'];
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
       }
     });
 
