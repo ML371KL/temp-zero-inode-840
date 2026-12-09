@@ -12,13 +12,13 @@
 // кэша, а фазы без цен (гейты, признаки) идут отдельными проходами.
 // Использование: node scripts/compute.mjs [--data data] [--site site]
 import { readJson, writeJson, readJsonGz, isoToday, addDaysIso, isIsoDate } from './lib/util.mjs';
-import { readPriceCache, nominalFactor, readStats, listedThrough, readLows, turnover20 } from './lib/prices.mjs';
+import { readPriceCache, hasPriceCache, nominalFactor, readStats, listedThrough, readLows, turnover20 } from './lib/prices.mjs';
 import { loadSymbolRanges, sameInstrumentAsLatest } from './lib/symbols.mjs';
 import {
   Panel, monthlyFromDaily, portfolioSeries, universeSeries, pairedDiff, turnover,
   factorAlpha, factorSeries, vsBenchmark, pathStats, neweyWestT, annualize, rfOf,
 } from './lib/portfolio.mjs';
-import { loadAllTrades, loadTickerRef, resolveTicker, issuerCategory, plausibleTicker } from './lib/universe.mjs';
+import { loadAllTrades, loadTickerRef, resolveTicker, resolveClass, lowsTicker, issuerCategory, plausibleTicker } from './lib/universe.mjs';
 import { applyGates, isPlanned, isNonCommon, DROP_LABELS, UNITS_TOL } from './lib/gates.mjs';
 import { buildOwnerGroups, isPersonOwner, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection } from './lib/routine.mjs';
@@ -102,6 +102,20 @@ const symRanges = loadSymbolRanges(DATA);
 if (!symRanges) console.log('[compute] реестра символов нет — площадка мёртвых эмитентов и принадлежность тикера не проверяются');
 
 let cntOtc = 0, cntBadTicker = 0, cntBadDate = 0, cntOtcByRegistry = 0;
+// Класс акций строки (lib/universe.mjs, resolveClass; задание 09.12.2026, Б1): у эмитента с несколькими листингами тикер строки —
+// ряд, чьё закрытие дня сделки ближе к цене формы. Нужны номинальные закрытия рядов-кандидатов: читаются только у таких эмитентов,
+// в отдельный кэш (не вытесняют ряды основного прохода) и сбрасываются после построения вселенной.
+const allSplits = readJson(join(DATA, 'prices', '_splits.json'), {});
+const classMemo = new Map();
+function closeAt(t, iso) {
+  if (!classMemo.has(t)) classMemo.set(t, hasPriceCache(DATA, t) ? readPriceCache(DATA, t) : null);
+  const s = classMemo.get(t);
+  if (!s?.length) return null;
+  const i = idxAtOrBefore(s, iso);
+  if (i < 0 || s[i][0] < addDaysIso(iso, -5)) return null;   // ряд кончился раньше сделки — у класса нет цены на её день
+  return s[i][1] * nominalFactor(allSplits[t], iso);
+}
+const classSwitch = new Map();     // «справочник→строка» -> строк: смены тикера по классу, для meta.json и журнала
 const trades = [];
 for (const r of tradesAll) {
   // Даты из форм не валидируются на стороне SEC: опечатка вроде «2026-06-31» доходит
@@ -113,9 +127,16 @@ for (const r of tradesAll) {
     if (!ref.get(r.cik)?.exchange) cntOtcByRegistry++;  // отсечено благодаря реестру, а не справочнику SEC
     continue;
   }
-  const t = resolveTicker(r, ref);
+  const { T: t } = resolveClass(r, ref, closeAt, { ranges: symRanges, nonCommon: isNonCommon });
   if (!plausibleTicker(t)) { cntBadTicker++; continue; }
+  const was = resolveTicker(r, ref);
+  if (t !== was) classSwitch.set(`${was}→${t}`, (classSwitch.get(`${was}→${t}`) ?? 0) + 1);
   trades.push({ ...r, T: t, cat });
+}
+classMemo.clear();
+if (classSwitch.size) {
+  console.log(`[compute] класс акций: тикер строки не тот, что в справочнике, у ${[...classSwitch.values()].reduce((a, b) => a + b, 0)} строк — `
+    + [...classSwitch.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => `${k} ${v}`).join(', '));
 }
 if (cntBadDate) console.log(`[compute] отброшено строк с некорректной датой: ${cntBadDate}`);
 trades.sort((a, b) => a.fdate < b.fdate ? -1 : a.fdate > b.fdate ? 1 : 0);
@@ -278,7 +299,6 @@ function forward(row, s) {
   return out;
 }
 
-const allSplits = readJson(join(DATA, 'prices', '_splits.json'), {});
 // Минимумы дня для гейта discount. Пусто — гейт работает по прежнему правилу.
 const lowsMap = readLows(DATA);
 if (lowsMap.size) console.log(`[compute] слой минимумов: ${lowsMap.size} дат`);
@@ -426,7 +446,8 @@ for (const r of buys) {
     fundOnly: isFundOnly(r),
     // признак эмитента; отсеивается только строка, чья собственная цена не сходится с котировкой (lib/gates.mjs, unitsRowMismatch)
     unitsMismatch: unitsMismatch.has(r.T),
-    lows: lowsMap.get(`${r.t}|${r.tdate}`) ?? null,
+    // ключ слоя — тикер формы, а у строки другого класса того же эмитента — тикер строки: закрытие и минимум одного ряда (Б1)
+    lows: lowsMap.get(`${lowsTicker(r, r.T, ref)}|${r.tdate}`) ?? null,
   });
 }
 
@@ -642,12 +663,14 @@ if (PLAN) {
     }
   }
   // Минимумы дня сделок из форм дня listFor, которых нет в слое reference/lows.csv.gz: ключ слоя — тикер ФОРМЫ и дата сделки (как у
-  // scripts/lows.mjs и у гейта «скидка к рынку»). Глубже года назад не ходим — как lows.mjs.
+  // scripts/lows.mjs и у гейта «скидка к рынку»), у строки другого класса того же эмитента — тикер строки (lowsTicker, Б1). Глубже года
+  // назад не ходим — как lows.mjs.
   if (listFor) {
     const cut = addDaysIso(listFor, -400);
     for (const r of buys) {
-      if (r.fdate !== listFor || !(r.val >= MORNING.minVal) || isNonCommon(r.sec) || !plausibleTicker(r.t) || r.tdate < cut) continue;
-      if (!lowsMap.has(`${r.t}|${r.tdate}`) && !(lows[r.t] ??= []).includes(r.tdate)) lows[r.t].push(r.tdate);
+      const lt = lowsTicker(r, r.T, ref);
+      if (r.fdate !== listFor || !(r.val >= MORNING.minVal) || isNonCommon(r.sec) || !plausibleTicker(lt) || r.tdate < cut) continue;
+      if (!lowsMap.has(`${lt}|${r.tdate}`) && !(lows[lt] ??= []).includes(r.tdate)) lows[lt].push(r.tdate);
     }
     for (const t of Object.keys(lows)) if (!lows[t].length) delete lows[t];
   }
@@ -1062,7 +1085,10 @@ const priceState = readJson(join(DATA, 'prices', '_state.json'), {});
 const priceQuality = readJson(join(DATA, 'prices', '_quality.json'), {});
 W('meta.json', {
   built: new Date().toISOString(), v: 2,
-  trades: { total: trades.length, buys: buys.length, otcExcluded: cntOtc, otcByRegistry: cntOtcByRegistry, badTicker: cntBadTicker, badDate: cntBadDate },
+  trades: { total: trades.length, buys: buys.length, otcExcluded: cntOtc, otcByRegistry: cntOtcByRegistry, badTicker: cntBadTicker, badDate: cntBadDate,
+    // класс акций (Б1): строк с тикером не из справочника и самые частые смены «справочник→строка»
+    classSwitched: [...classSwitch.values()].reduce((a, b) => a + b, 0),
+    classSwitches: Object.fromEntries([...classSwitch.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20)) },
   load: loadStats,
   gates: { ok: okN, drops: dropCounts, labels: DROP_LABELS },
   universe: { priced: pricedTickers.size, noPrices: noPriceTickers.size },

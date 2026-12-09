@@ -582,14 +582,23 @@ export async function fetchFiling(path, { retries = 4 } = {}) {
 export async function fetchTickerRef() {
   const { body } = await politeFetch('https://www.sec.gov/files/company_tickers_exchange.json', { as: 'text' });
   if (!body) throw new Error('company_tickers_exchange.json недоступен');
-  const j = JSON.parse(body);
+  return parseTickerRef(JSON.parse(body));
+}
+
+// company_tickers_exchange.json → Map(cik → { ticker, exchange, name, all? }). ticker и exchange — первый листинг CIK (основной класс:
+// так справочник жил до 12.2026, на нём стоят переименования и площадка эмитента). all — все листинги [[тикер, биржа]…] в порядке
+// файла, только у эмитентов, у которых их больше одного: по ним выбирается класс строки (universe.mjs, resolveClass; задание
+// 09.12.2026, Б1). Остальные записи — без all: файл справочника растёт на сотни записей, а не вдвое.
+export function parseTickerRef(j) {
   const iCik = j.fields.indexOf('cik'), iT = j.fields.indexOf('ticker'),
     iEx = j.fields.indexOf('exchange'), iName = j.fields.indexOf('name');
   const byCik = new Map();
   for (const row of j.data) {
     const cik = row[iCik];
+    const cur = byCik.get(cik);
     // Первый листинг CIK — основной класс акций
-    if (!byCik.has(cik)) byCik.set(cik, { ticker: row[iT], exchange: row[iEx], name: row[iName] });
+    if (!cur) { byCik.set(cik, { ticker: row[iT], exchange: row[iEx], name: row[iName] }); continue; }
+    (cur.all ??= [[cur.ticker, cur.exchange]]).push([row[iT], row[iEx]]);
   }
   return byCik;
 }

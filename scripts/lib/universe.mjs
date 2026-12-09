@@ -1,6 +1,6 @@
 // Загрузка и дедупликация сделок; вселенная эмитентов.
 import { readJsonGz, readJson } from './util.mjs';
-import { exchangeAt } from './symbols.mjs';
+import { exchangeAt, sameInstrumentAsLatest } from './symbols.mjs';
 import { secKey } from './edgar.mjs';
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -164,6 +164,134 @@ export function resolveTicker(row, ref) {
   const cur = ref.get(row.cik);
   if (cur?.ticker) return cur.ticker.toUpperCase();
   return row.t || null;
+}
+
+// ---------- Классы акций (задание 09.12.2026, Б1; audit-840-verify-fable-2026-12-09, раздел 2.1) ----------
+// У эмитента с несколькими биржевыми листингами (Biglari BH-A и BH, Liberty Media FWONA и FWONK, Zillow ZG и Z, Greif GEF и GEF-B)
+// справочник даёт один тикер — первый листинг CIK, и до 12.2026 он доставался всем строкам эмитента: покупка класса B Biglari
+// ($357) записывалась на класс A ($1 850), покупка Liberty SiriusXM — на Formula One. Тикер формы ненадёжен: Biglari пишет «BH»
+// и у покупок класса A, Liberty — «LSXMA» у Formula One и серии C, Zillow и Greif — оба класса сразу («Z AND ZG», «GEF, GEF-B»).
+// Надёжна цена: закрытие дня сделки у купленного класса рядом с ценой формы, у другого класса — нет (у Biglari в пять раз дальше).
+// Правило: эмитент с одним листингом — как раньше (переименования FB→META не трогаются). С несколькими — кандидаты: первый листинг
+// справочника; листинги, которые называет сама форма; листинг-«сосед» первого с буквой класса из названия бумаги (Class B у GEF —
+// GEF-B, Class C у LILA — LILAK: у компаний Liberty серия C — буква K); тикеры формы вне нынешних листингов, если реестр символов
+// подтверждает, что на дату сделки это тот же инструмент, что и сейчас (LSXMK: класс ушёл в другую компанию, ряд остался). Прочие
+// листинги (привилегированные, облигации, юниты эмитента) кандидатами не становятся. Выбор: ряд, чьё закрытие дня сделки явно ближе
+// к цене формы; иначе — кандидат с буквой класса из названия (Under Armour пишет «UA» и у класса A — это UAA; Fox пишет «FOX» у
+// класса A — это FOXA); иначе — нынешний листинг, который называет форма, если он один; иначе — справочник.
+export const CLASS_PX_MAX = 0.10;     // ближайший кандидат — не дальше 10% от цены формы
+export const CLASS_PX_GAP = 0.02;     // второй дальше ближайшего вдвое и ещё на 2 п.п.: Z 20,20 и ZG 20,84 при цене формы 20,00 — Z
+export const CLASS_PX_SOLO = 0.05;    // цена есть у одного кандидата: он — если не дальше 5%
+
+// Тикер к общему виду: верхний регистр, разделитель класса — дефис (BH.A, BH/A, BH A → BH-A)
+export function normTicker(t) {
+  return String(t ?? '').trim().toUpperCase().replace(/[./\s]+/g, '-').replace(/^-+|-+$/g, '');
+}
+const bare = t => normTicker(t).replace(/-/g, '');      // BH-A, BH.A, BHA — одно и то же; GEFB и GEF-B — тоже
+
+// Тикеры из поля формы: «GEF, GEF-B», «Z AND ZG», «MOGA/MOGB» — по отдельности; «BH.A», «BRK/B» — один тикер с классом
+export function formTokens(t) {
+  const s = String(t ?? '').toUpperCase().replace(/\bAND\b/g, ',').replace(/[;&]/g, ',');
+  const out = [];
+  for (const part of s.split(/[,\s]+/)) {
+    if (!part) continue;
+    const sl = part.split('/');
+    for (const p of (sl.length === 2 && sl[0].length >= 2 && sl[1].length >= 2 ? sl : [part])) {
+      const n = normTicker(p);
+      if (plausibleTicker(n) && !out.includes(n)) out.push(n);
+    }
+  }
+  return out;
+}
+
+// Биржевые листинги эмитента, если их не меньше двух; иначе null. ref-запись: {ticker, exchange, all?: [[тикер, биржа]…]}
+export function classListings(cur) {
+  if (!Array.isArray(cur?.all)) return null;
+  const out = [...new Set(cur.all.filter(x => Array.isArray(x) && ALLOWED_EXCHANGES.has(x[1])).map(x => normTicker(x[0])).filter(plausibleTicker))];
+  return out.length >= 2 ? out : null;
+}
+
+// Буква класса из названия бумаги: «Class B Common Stock» → B, «Series C Liberty SiriusXM Common Stock» → C; нет — null
+export function classLetter(sec) {
+  const m = /\b(?:class|series)\s+([A-Z])\b/i.exec(String(sec ?? ''));
+  return m ? m[1].toUpperCase() : null;
+}
+// Буква класса тикера среди кандидатов: остаток после общего начала (UAA и UA → «A» и «»; BH-A и BH → «A» и «»)
+function suffixLetters(cands) {
+  const b = cands.map(bare);
+  let k = 0;
+  while (b.every(x => x.length > k && x[k] === b[0][k])) k++;
+  return new Map(cands.map((t, i) => [t, b[i].slice(k)]));
+}
+const letterFits = (suf, x) => suf === x || (x === 'C' && suf === 'K');
+
+// Кандидаты в тикер строки (см. выше); пусто — выбирать не из чего (один листинг или форма не называет другой класс)
+export function classCandidates(row, ref, ranges = null) {
+  const listings = classListings(ref.get(row.cik));
+  if (!listings) return [];
+  const byBare = new Map(listings.map(t => [bare(t), t]));
+  const toks = formTokens(row.t);
+  const base = normTicker(resolveTicker(row, ref));
+  const named = toks.map(x => byBare.get(bare(x))).filter(Boolean);
+  // сосед первого листинга по букве класса из названия: GEF + B, LILA + K (серия C), HEI + A; у тикера с буквой класса на конце —
+  // от его основы (CRD-A → CRD-B, BRK-B → BRK-A)
+  const x = classLetter(row.sec);
+  const sib = [];
+  if (x) {
+    const b = bare(base), roots = [b, ...('ABCK'.includes(b.slice(-1)) && b.length >= 2 ? [b.slice(0, -1)] : [])];
+    for (const r of roots) for (const l of (x === 'C' ? ['C', 'K'] : [x])) if (byBare.has(r + l)) sib.push(byBare.get(r + l));
+  }
+  const stale = ranges && row.tdate ? toks.filter(x => !byBare.has(bare(x)) && sameInstrumentAsLatest(ranges, x, row.tdate) === true) : [];
+  const out = [...new Set([base, ...named, ...sib, ...stale])].filter(plausibleTicker);
+  return out.length >= 2 ? out : [];
+}
+
+// Тикеры, ряды цен которых нужны для выбора класса строки (prices.mjs, lows.mjs): те же кандидаты
+export function classFetchTickers(row, ref, ranges = null) {
+  return classCandidates(row, ref, ranges);
+}
+
+// Тикер строки с учётом класса. closeAt(тикер, дата) — номинальное закрытие ряда на дату сделки (или null); ranges — реестр
+// символов (без него тикеры формы вне справочника кандидатами не становятся); nonCommon(название бумаги) — строка не обыкновенных
+// акций (её класс не выбирается). Ответ: { T, how }: how — 'ref' (как раньше), 'price' (по закрытию дня сделки), 'title' (по букве
+// класса из названия бумаги), 'form' (по тикеру формы).
+export function resolveClass(row, ref, closeAt, { ranges = null, nonCommon = null } = {}) {
+  const base = resolveTicker(row, ref);
+  const cands = classCandidates(row, ref, ranges);
+  if (!cands.length || !(row.px > 0) || !row.tdate || (nonCommon && nonCommon(row.sec))) return { T: base, how: 'ref' };
+  const priced = [];
+  for (const t of cands) {
+    const c = closeAt(t, row.tdate);
+    if (c > 0) priced.push({ t, d: Math.abs(c / row.px - 1) });
+  }
+  priced.sort((a, b) => a.d - b.d);
+  const [p1, p2] = priced;
+  if (p1 && (p2 ? p1.d <= CLASS_PX_MAX && p2.d >= 2 * p1.d + CLASS_PX_GAP : p1.d <= CLASS_PX_SOLO)) return { T: p1.t, how: 'price' };
+  // буква класса и тикер формы не выбирают ряд, чья цена явно не сходится с ценой формы: «Series C Liberty SiriusXM» при кандидатах
+  // FWONA и FWONK — это не FWONK (Formula One серии C), а другой бизнес
+  const dOf = new Map(priced.map(p => [p.t, p.d]));
+  const plausible = t => !dOf.has(t) || dOf.get(t) <= CLASS_PX_MAX;
+  const x = classLetter(row.sec);
+  if (x) {
+    const suf = suffixLetters(cands);
+    const fit = cands.filter(t => letterFits(suf.get(t), x));
+    if (fit.length === 1 && plausible(fit[0])) return { T: fit[0], how: 'title' };
+  }
+  const listings = new Map(classListings(ref.get(row.cik)).map(t => [bare(t), t]));
+  const named = [...new Set(formTokens(row.t).map(x => listings.get(bare(x))).filter(Boolean))];
+  if (named.length === 1 && plausible(named[0])) return { T: named[0], how: 'form' };
+  return { T: base, how: 'ref' };
+}
+
+// Ключ слоя минимумов дня (reference/lows.csv.gz: тикер ФОРМЫ и дата) для строки с тикером T. Слой собран по тикеру формы, поэтому
+// у переименований (FB → META) и тикеров вне справочника ключ прежний. Но если форма называет нынешний листинг эмитента, а ряд строки —
+// другой класс (форма «BH», класс A), минимум дня — ряда строки: гейт сравнивает цену формы с закрытием и минимумом одного ряда.
+export function lowsTicker(row, T, ref) {
+  const toks = formTokens(row.t);
+  if (toks.length === 1 && bare(toks[0]) === bare(T)) return row.t;
+  const listings = classListings(ref.get(row.cik));
+  if (listings && toks.some(x => listings.some(l => bare(l) === bare(x)))) return T;
+  return row.t;
 }
 
 // 'listed' — NYSE/Nasdaq/CBOE сейчас; 'otc' — исключаем; 'unknown' — площадка неизвестна.

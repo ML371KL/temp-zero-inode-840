@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { secDate, parseTsv, addDaysIso, isoToday, readJson, writeJson, writeJsonGz, readJsonGz, isIsoDate } from './lib/util.mjs';
 import { zipCreate, zipExtract } from './lib/zip.mjs';
-import { normalizeQuarterZip, relFlags, parseFormIdx, parseForm4Txt, acceptedAt, SHARD_VERSION } from './lib/edgar.mjs';
+import { normalizeQuarterZip, relFlags, parseFormIdx, parseForm4Txt, acceptedAt, SHARD_VERSION, parseTickerRef } from './lib/edgar.mjs';
 import {
   mergeSeries, writePriceCache, nominalFactor, sanitizeSeries, metaAcceptable, normalizeTiingo,
   trimFrozenTail, repairUnadjustedSplits, clipToInstrument, cutAtDataBreak, listedThrough, fetchYahooDaily, turnover20,
@@ -33,7 +33,7 @@ import { applyGates, isPlanned, isNonCommon, isImplausible } from './lib/gates.m
 import { isEntityName, isPersonOwner, buildOwnerGroups, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection, typicalBuyValue } from './lib/routine.mjs';
 import { classifyFootnotes, rowFootnoteFlags } from './lib/footnotes.mjs';
-import { loadAllTrades, issuerCategory } from './lib/universe.mjs';
+import { loadAllTrades, issuerCategory, resolveTicker, resolveClass, classCandidates, classFetchTickers, classListings, formTokens, normTicker, classLetter, lowsTicker } from './lib/universe.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 process.env.MORNING_URL = 'http://127.0.0.1:9';        // отметки писем (notify.mjs) в тестах не уходят в боевой воркер
@@ -649,6 +649,104 @@ ok('issuerCategory: у мёртвого эмитента площадка бер
   assert.equal(issuerCategory({ cik: 444, t: 'ZZZZ', tdate: '2018-05-05' }, ref, ranges), 'unknown');
   assert.equal(issuerCategory({ cik: 222, t: 'DEAD', tdate: '2018-05-05' }, ref, null), 'unknown', 'без реестра поведение прежнее');
 });
+
+// ---------- классы акций (задание 09.12.2026, Б1) ----------
+{
+  const SEC = { fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+    [1726173, 'Biglari Holdings Inc.', 'BH-A', 'NYSE'], [1726173, 'Biglari Holdings Inc.', 'BH', 'NYSE'],
+    [1560385, 'Liberty Media Corp', 'FWONA', 'Nasdaq'], [1560385, 'Liberty Media Corp', 'FWONK', 'Nasdaq'], [1560385, 'Liberty Media Corp', 'FWONB', 'OTC'],
+    [1712184, 'Liberty Latin America Ltd.', 'LILA', 'Nasdaq'], [1712184, 'Liberty Latin America Ltd.', 'LILAK', 'Nasdaq'], [1712184, 'Liberty Latin America Ltd.', 'LILAP', 'Nasdaq'],
+    [1336917, 'Under Armour', 'UAA', 'NYSE'], [1336917, 'Under Armour', 'UA', 'NYSE'],
+    [43920, 'GREIF, INC', 'GEF', 'NYSE'], [43920, 'GREIF, INC', 'GEF-B', 'NYSE'],
+    [19617, 'JPMORGAN CHASE & CO', 'JPM', 'NYSE'], [19617, 'JPMORGAN CHASE & CO', 'JPM-PC', 'NYSE'],
+    [1326801, 'Meta Platforms', 'META', 'Nasdaq'],
+  ] };
+  const ref = parseTickerRef(SEC);
+  // закрытия дня сделки по тикерам (номинал), нет ключа — ряда нет
+  const C = { 'BH-A': 1847.58, BH: 366.0, FWONA: 65.24, FWONK: 72.05, LSXMK: 29.31, LILA: 16.7, LILAK: 16.6, UAA: 5.31, UA: 5.06,
+    GEF: 55.9, 'GEF-B': 70.3, JPM: 26.0, 'JPM-PC': 25.02, META: 250, FB: 249.5 };
+  const closeAt = c => t => (t in c ? c[t] : null);
+  const at = closeAt(C);
+  const ranges = { LSXMK: [[1, '2013-01-10', '2024-09-09']], FB: [[1, '2012-05-18', '2022-06-08'], [1, '2025-03-01', '2026-08-03']] };
+  const row = (cik, t, sec, px, tdate = '2026-11-19') => ({ cik, t, sec, px, tdate });
+
+  ok('классы акций: справочник хранит все листинги эмитента, первый — как раньше', () => {
+    assert.deepEqual(ref.get(1726173), { ticker: 'BH-A', exchange: 'NYSE', name: 'Biglari Holdings Inc.', all: [['BH-A', 'NYSE'], ['BH', 'NYSE']] });
+    assert.deepEqual(ref.get(1326801), { ticker: 'META', exchange: 'Nasdaq', name: 'Meta Platforms' }, 'один листинг — без all');
+    assert.deepEqual(classListings(ref.get(1560385)), ['FWONA', 'FWONK'], 'внебиржевой FWONB — не листинг');
+    assert.equal(classListings(ref.get(1326801)), null);
+  });
+
+  ok('классы акций: тикеры из поля формы', () => {
+    assert.deepEqual(formTokens('Z AND ZG'), ['Z', 'ZG']);
+    assert.deepEqual(formTokens('GEF, GEF.B'), ['GEF', 'GEF-B']);
+    assert.deepEqual(formTokens('GEF,GEF.B'), ['GEF', 'GEF-B']);
+    assert.deepEqual(formTokens('MOGA/MOGB'), ['MOGA', 'MOGB']);
+    assert.deepEqual(formTokens('BH.A'), ['BH-A']);
+    assert.deepEqual(formTokens('BRK/B'), ['BRK-B']);
+    assert.deepEqual(formTokens(''), []);
+    assert.equal(normTicker(' bh.a '), 'BH-A');
+    assert.equal(classLetter('Series C Liberty SiriusXM Common Stock'), 'C');
+    assert.equal(classLetter('Class B common stock'), 'B');
+    assert.equal(classLetter('Common Stock'), null);
+  });
+
+  ok('классы акций: Biglari — класс по закрытию дня сделки, форма пишет «BH» у обоих', () => {
+    // живые формы 23.11 и 30.11.2026: класс B по $357–366 был записан на BH-A ($1 850)
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class B common stock', 364.23), ref, at), { T: 'BH', how: 'price' });
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class A common stock', 1823.63), ref, at), { T: 'BH-A', how: 'price' });
+    // ряда класса B ещё нет (первый прогон после выпуска): класс A далеко — тикер формы; класс A рядом — он
+    const noB = closeAt({ 'BH-A': 1847.58 });
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class B common stock', 364.23), ref, noB), { T: 'BH', how: 'form' });
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class A common stock', 1823.63), ref, noB), { T: 'BH-A', how: 'price' });
+    // без рядов вовсе: класс B — по букве класса не выбрать (у BH нет буквы), по тикеру формы — BH
+    assert.deepEqual(resolveClass(row(1726173, 'BH', 'Class B common stock', 364.23), ref, () => null), { T: 'BH', how: 'form' });
+    assert.equal(resolveTicker(row(1726173, 'BH', 'Class B common stock', 364.23), ref), 'BH-A', 'прежний выбор — первый листинг');
+  });
+
+  ok('классы акций: один листинг и переименование — как раньше', () => {
+    // форма 2016 года с тикером FB: справочник даёт META, тикер формы с рядом кандидатом не становится
+    assert.deepEqual(resolveClass(row(1326801, 'FB', 'Class A Common Stock', 249.5, '2016-05-05'), ref, at, { ranges }), { T: 'META', how: 'ref' });
+    assert.deepEqual(classCandidates(row(1326801, 'FB', 'Class A Common Stock', 249.5), ref, ranges), []);
+    // привилегированные эмитента кандидатами не становятся, даже если цена формы ближе к ним
+    assert.deepEqual(resolveClass(row(19617, 'JPM', 'Common Stock', 25.0), ref, at), { T: 'JPM', how: 'ref' });
+  });
+
+  ok('классы акций: класс ушёл в другую компанию — тикер формы с рядом и подтверждением реестра', () => {
+    const r = row(1560385, 'LSXMK', 'Series C Liberty SiriusXM Common Stock', 29.22, '2024-03-05');
+    assert.deepEqual(resolveClass(r, ref, at, { ranges }), { T: 'LSXMK', how: 'price' });
+    // без реестра LSXMK не кандидат; буква C указала бы на FWONK, но его цена не сходится с ценой формы — справочник
+    assert.deepEqual(resolveClass(r, ref, at), { T: 'FWONA', how: 'ref' });
+    // реестр говорит, что на дату сделки символ принадлежал другому инструменту, — не кандидат
+    assert.deepEqual(classCandidates({ ...r, t: 'FB', cik: 1560385, tdate: '2016-01-01' }, ref, ranges).includes('FB'), false);
+  });
+
+  ok('классы акций: близкие цены — буква класса из названия, затем тикер формы', () => {
+    // Under Armour пишет «UA» и у класса A: класс A — UAA, класс C — тикер формы UA
+    assert.deepEqual(resolveClass(row(1336917, 'UA', 'Class A Common Shares', 5.2), ref, at), { T: 'UAA', how: 'title' });
+    assert.deepEqual(resolveClass(row(1336917, 'UA', 'Class C Common Shares', 5.2), ref, at), { T: 'UA', how: 'form' });
+    // LILA: форма пишет «LILA», у класса C (у Liberty — буква K) сосед LILAK; привилегированный LILAP не кандидат
+    assert.deepEqual(classCandidates(row(1712184, 'LILA', 'Class C Common Shares', 16.65), ref), ['LILA', 'LILAK']);
+    assert.deepEqual(resolveClass(row(1712184, 'LILA', 'Class C Common Shares', 16.65), ref, at), { T: 'LILAK', how: 'title' });
+    assert.deepEqual(resolveClass(row(1712184, 'LILA', 'Class A Common Shares', 16.65), ref, at), { T: 'LILA', how: 'ref' });
+    // Greif: «GEF, GEF-B» — оба; класс B по цене, класс A — первый листинг
+    assert.deepEqual(resolveClass(row(43920, 'GEF, GEF-B', 'Class B Common Stock', 70.2), ref, at), { T: 'GEF-B', how: 'price' });
+    assert.deepEqual(resolveClass(row(43920, 'GEF, GEF-B', 'Class A Common Stock', 55.89), ref, at), { T: 'GEF', how: 'price' });
+    // строка не обыкновенных акций — класс не выбирается
+    assert.deepEqual(resolveClass(row(43920, 'GEF', 'Class B Preferred', 70.2), ref, at, { nonCommon: s => /preferred/i.test(s) }), { T: 'GEF', how: 'ref' });
+  });
+
+  ok('классы акций: ряды для загрузки и ключ слоя минимумов', () => {
+    assert.deepEqual(classFetchTickers(row(1726173, 'BH', 'Class B common stock', 364.23), ref), ['BH-A', 'BH']);
+    assert.deepEqual(classFetchTickers(row(1326801, 'META', 'Common', 250), ref), []);
+    // форма «BH», строка класса A: минимум дня — ряда BH-A, а не BH
+    assert.equal(lowsTicker(row(1726173, 'BH', 'Class A common stock', 1823.63), 'BH-A', ref), 'BH-A');
+    assert.equal(lowsTicker(row(1726173, 'BH', 'Class B common stock', 364.23), 'BH', ref), 'BH');
+    // переименование: ключ слоя — тикер формы, как раньше
+    assert.equal(lowsTicker(row(1326801, 'FB', 'Class A Common Stock', 249.5), 'META', ref), 'FB');
+    assert.equal(lowsTicker(row(43920, 'GEF, GEF-B', 'Class B Common Stock', 70.2), 'GEF-B', ref), 'GEF-B');
+  });
+}
 
 // ---------- юрлица и кластеры ----------
 ok('entity: различение физлиц и юрлиц', () => {
