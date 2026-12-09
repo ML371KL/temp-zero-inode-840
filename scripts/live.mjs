@@ -19,6 +19,7 @@ import { fetchDayIndex, fetchFiling, parseForm4Txt, uniqueFilings, secKey, edgar
 import { FPI, fpiFormsPath, emptyFpiForms, absorbFpiForms, parseFpiIdx, fillQuartersFor, fullIndexUrl, fullIndexText } from './lib/fpi.mjs';
 import { loadFeed, feedFormUsable } from './lib/feed.mjs';
 import { isWeekend, nextWeekday, missingIndexVerdict, shouldProbeNext, coverageEntry, pruneCoverage, firstUncoveredDay, windowStart } from './lib/livecal.mjs';
+import { isSecClosed } from './lib/calendar.mjs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -36,9 +37,10 @@ const today = argVal('--today', isoToday());   // --today — только дл�
 const FPI_FILL = args.includes('--fpi-fill');
 // Запасной источник дневного индекса — квартальный full-index (lib/edgar.mjs, fetchDayIndex): с 08.12.2026 SEC закрыла дневные файлы
 // (403), а квартальный индекс обновляет каждую ночь. Флаг передаёт только сборка GitHub (daily.yml, backfill.yml); спрашивается он только
-// для прошедших дней (день < сегодня по UTC): у сегодняшнего дня строк в нём ещё нет, а качать 3–6 МБ впустую незачем.
+// для прошедших рабочих дней SEC (день < сегодня по UTC и SEC по календарю работала): у сегодняшнего дня строк в нём ещё нет, а у
+// праздника их нет вовсе — сбой загрузки квартального файла не должен останавливать проход на настоящем празднике.
 const FULL_FALLBACK = args.includes('--full-index-fallback');
-const idxOpts = d => ({ retries: RETRIES, fullFallback: FULL_FALLBACK && d < today });
+const idxOpts = d => ({ retries: RETRIES, fullFallback: FULL_FALLBACK && d < today && !isSecClosed(d) });
 const started = Date.now();
 const nowIso = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const overBudget = () => Date.now() - started > BUDGET_MS;
@@ -311,7 +313,8 @@ const doneThisRun = new Set();
 const redoable = c => c?.status === 'holiday' || (c?.indexed === 0 && c?.error === EMPTY_JSON);
 async function redoFalseHolidays() {
   const since = addDaysIso(today, -REDO_HOLIDAY_DAYS);
-  const cands = Object.keys(coverage).filter(d => redoable(coverage[d]) && !isWeekend(d) && d >= since && d >= from && d < day && !doneThisRun.has(d)).sort();
+  // Настоящие праздники SEC по календарю (lib/calendar.mjs) не спрашиваются: индекса у них не бывает
+  const cands = Object.keys(coverage).filter(d => redoable(coverage[d]) && !isWeekend(d) && !isSecClosed(d) && d >= since && d >= from && d < day && !doneThisRun.has(d)).sort();
   for (const d of cands) {
     if (overBudget() || secBlocked) return;
     let r;

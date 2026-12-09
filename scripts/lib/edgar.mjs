@@ -338,22 +338,30 @@ export function parseDayIndexJson(text) {
 // index.ГГГГММДД.json, а квартальный индекс SEC обновляет каждую ночь (≈ 22:09 ET), и в нём те же строки: за 07–08.12 — 1 201 и 1 248 строк
 // форм 4 и 4/A против 1 201 и 1 249 в index.ГГГГММДД.json. День берётся по колонке «Date Filed» (в full-index даты с дефисами). День есть,
 // если шапка «Last Data Received» не раньше него и за этот день в индексе есть хоть одна форма 4; иначе — «индекса нет» (праздник или ещё не
-// вышел — решает прогон, как для дневного файла). Файл 3–6 МБ сжатый: за процесс качается один раз на квартал; сбой загрузки не запоминается.
-const MONTHS = { January: '01', February: '02', March: '03', April: '04', May: '05', June: '06', July: '07', August: '08', September: '09', October: '10', November: '11', December: '12' };
+// вышел — решает прогон, как для дневного файла). Шапку не разобрать — последний день файла не берётся: он может быть неполным, если SEC
+// обновит файл посреди дня. Файл 3–6 МБ сжатый: за процесс качается один раз на квартал; сбой загрузки тоже запоминается до конца процесса
+// (следующий день прогона не ждёт тот же таймаут — «не достучались» для него сразу).
+const MONTHS = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
 export function fullIndexLastDay(text) {
-  const m = /Last Data Received:\s+([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})/.exec(String(text ?? '').slice(0, 4000));
-  return m && MONTHS[m[1]] ? `${m[3]}-${MONTHS[m[1]]}-${m[2].padStart(2, '0')}` : null;
+  const m = /Last Data Received:\s+([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),\s+(\d{4})/.exec(String(text ?? '').slice(0, 4000));
+  const mon = m && MONTHS[m[1].toLowerCase()];
+  return mon ? `${m[3]}-${mon}-${m[2].padStart(2, '0')}` : null;
 }
 const IDX_DATE_RE = /\s(\d{4})-?(\d{2})-?(\d{2})\s+edgar\/data\/\S+\s*$/;
 export function parseFullIndexDay(text, iso) {
   const last = fullIndexLastDay(text);
   if (last && last < iso) return null;
   const lines = [];
+  let maxDate = '';
   for (const raw of String(text ?? '').split('\n')) {
     const line = raw.replace(/\r$/, '');
     const m = IDX_DATE_RE.exec(line);
-    if (m && `${m[1]}-${m[2]}-${m[3]}` === iso) lines.push(line);
+    if (!m) continue;
+    const d = `${m[1]}-${m[2]}-${m[3]}`;
+    if (d > maxDate) maxDate = d;
+    if (d === iso) lines.push(line);
   }
+  if (!last && maxDate && iso >= maxDate) return null;
   const day = lines.join('\n');
   const entries = parseFormIdx(day);
   return entries.length ? { entries, fpi: parseFpiIdx(day), lastData: last } : null;
@@ -363,8 +371,8 @@ function fullIndexOf(iso, retries) {
   const [y, m] = iso.split('-');
   const url = fullIndexUrl(edgarBase(), y, Math.ceil(Number(m) / 3));
   if (!fullIndexCache.has(url)) {
-    const p = politeFetch(url, { retries, timeoutMs: 180000 }).then(r => (r.body ? fullIndexText(r.body) : null));
-    p.catch(() => fullIndexCache.delete(url));
+    const p = politeFetch(url, { retries, timeoutMs: 60000 }).then(r => (r.body ? fullIndexText(r.body) : null));
+    p.catch(() => {});   // неудача остаётся в кэше: повторные вызовы в этом процессе сразу получают то же исключение
     fullIndexCache.set(url, p);
   }
   return fullIndexCache.get(url);

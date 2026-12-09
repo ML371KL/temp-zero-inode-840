@@ -3335,7 +3335,11 @@ rmSync(NTMP, { recursive: true, force: true });
     assert.deepEqual(r.fpi, [{ cik: 808439, date: '2026-12-07' }]);
     assert.equal(parseFullIndexDay(t, '2026-12-09'), null, 'день позже «Last Data Received» — индекса ещё нет');
     assert.equal(parseFullIndexDay(t, '2026-12-05'), null, 'выходной без строк — индекса нет');
-    assert.deepEqual(parseFullIndexDay(fullText(d7, null), '2026-12-07').entries.length, 3, 'без шапки — по строкам');
+    const noHead = fullText([...d7, other[0]], null);
+    assert.equal(parseFullIndexDay(noHead, '2026-12-07').entries.length, 3, 'без шапки — по строкам');
+    assert.equal(parseFullIndexDay(noHead, '2026-12-08'), null, 'без шапки последний день файла не берётся: он может быть неполным');
+    assert.equal(fullIndexLastDay('Last Data Received:    Dec 8, 2026'), '2026-12-08', 'сокращённый месяц');
+    assert.equal(fullIndexLastDay('Last Data Received:    Sept. 30, 2026'), '2026-09-30');
   });
 
   // ---------- сквозной прогон live.mjs и проба индекса ночной сборки против подставного EDGAR ----------
@@ -3373,6 +3377,7 @@ rmSync(NTMP, { recursive: true, force: true });
     if (fm) {
       const f = fullIdx[`${fm[1]}Q${fm[2]}`];
       if (!f) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
+      if (f.status) { res.writeHead(f.status); res.end('busy'); return; }
       res.writeHead(200, { 'content-type': 'application/x-gzip', ...(f.enc ? { 'content-encoding': 'gzip' } : {}) }); res.end(gzipJ(f.text)); return;
     }
     const m = /daily-index\/\d{4}\/QTR\d\/(form|index)\.(\d{4})(\d{2})(\d{2})\.(idx|json)$/.exec(url);
@@ -3434,7 +3439,7 @@ rmSync(NTMP, { recursive: true, force: true });
       assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB', 'CCC']);
     });
 
-    await okAsync('индекс JSON: настоящий праздник не перезапускает проход и стоит две пробы', async () => {
+    await okAsync('индекс JSON: настоящий праздник не перезапускает проход и перечиткой не спрашивается', async () => {
       const n0 = hitsJ.length;
       const r = await runLiveJ('2026-12-09');
       assert.equal(r.code, 0, r.out);
@@ -3442,7 +3447,7 @@ rmSync(NTMP, { recursive: true, force: true });
       const s = stJ();
       assert.equal(s.lastDay, '2026-12-08', 'проход не откатился');
       const probes = hitsJ.slice(n0).filter(h => /20261126/.test(h));
-      assert.equal(probes.length, 2, `26.11: .idx и .json — ${probes.join(', ')}`);
+      assert.equal(probes.length, 0, `праздник SEC по календарю (26.11) перечиткой не спрашивается — ${probes.join(', ')}`);
       assert.equal(hitsJ.slice(n0).filter(h => /\.txt$/.test(h)).length, 0, 'пройденные дни заново не качаются');
     });
 
@@ -3579,6 +3584,37 @@ rmSync(NTMP, { recursive: true, force: true });
         assert.equal(uniqJ(r.entries).length, 2);
       } finally {
         jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4'];
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('запасной квартальный индекс: на празднике SEC не спрашивается — его сбой (500) проход не останавливает', async () => {
+      jsonDays['2026-11-27'] = JSON.stringify([jrow('4', 555000, '2026-11-27', pathJ(555000, E))]);
+      fullIdx['2026Q4'] = { status: 500 };
+      try {
+        startState({ lastDay: '2026-11-25' });
+        const n0 = hitsJ.length;
+        const r = await runLiveJ('2026-11-30', ['--full-index-fallback']);
+        assert.equal(r.code, 0, r.out);
+        const s = stJ();
+        assert.equal(s.coverage['2026-11-26'].status, 'holiday', JSON.stringify(s.coverage));
+        assert.equal(s.coverage['2026-11-27'].status, 'complete');
+        assert.equal(s.lastDay, '2026-11-29', 'проход прошёл праздник и пятницу');
+        assert.equal(hitsJ.slice(n0).filter(h => /full-index/.test(h)).length, 0, 'квартальный файл ради праздника и сегодняшнего дня не качался');
+      } finally { delete jsonDays['2026-11-27']; delete fullIdx['2026Q4']; }
+    });
+
+    await okAsync('запасной квартальный индекс: неудача загрузки запоминается до конца процесса — второй день не ждёт тот же таймаут', async () => {
+      const keep = { base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      fullIdx['2027Q1'] = { status: 500 };
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      try {
+        const n0 = hitsJ.length;
+        await assert.rejects(fetchDayIndex('2027-01-05', { retries: 0, fullFallback: true }), /HTTP 500/);
+        await assert.rejects(fetchDayIndex('2027-01-06', { retries: 0, fullFallback: true }), /HTTP 500/);
+        assert.equal(hitsJ.slice(n0).filter(h => /full-index\/2027\/QTR1\/form\.gz$/.test(h)).length, 1, 'квартальный файл запрошен один раз');
+      } finally {
+        delete fullIdx['2027Q1'];
         for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
       }
     });
