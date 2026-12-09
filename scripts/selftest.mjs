@@ -1308,17 +1308,20 @@ writeJsonGz(join(TMP, 'trades', 'live.json.gz'), {
   amend: [],
 });
 
-ok('loadAllTrades: дедуп и приоритет 4/A', () => {
+ok('loadAllTrades: дедуп; поправка 4/A находит исходную форму, на её дате — суммы исходной (В6)', () => {
   const { trades, stats } = loadAllTrades(TMP);
   const a2 = trades.filter(r => r.cik === 111 && r.tdate === '2020-02-11');
   assert.equal(a2.length, 1);
-  assert.equal(a2[0].form, '4/A');
-  assert.equal(a2[0].px, alfaAt('2020-02-11') + 0.5);
+  // задание 09.12.2026, В6: до 12.2026 строка брала цену поправки (+0,5) на дату исходной формы — заглядывание вперёд
+  assert.equal(a2[0].form, '4'); assert.equal(a2[0].acc, 'A2');
+  assert.equal(a2[0].px, alfaAt('2020-02-11'));
+  assert.equal(a2[0].fdate, '2020-02-13'); assert.equal(a2[0].famend, '2020-02-25');
   assert.equal(stats.replacedByAmendment, 1);
 });
-ok('loadAllTrades: поправка числа акций замещает оригинал, а не удваивает', () => {
+ok('loadAllTrades: поправка числа акций находит оригинал, а не удваивает; на дате оригинала — его суммы', () => {
   // Регрессия: количество акций входило в ключ, поэтому 4/A, правящая именно его,
-  // не находила оригинал — и битая строка оставалась в выборке вторым экземпляром
+  // не находила оригинал — и битая строка оставалась в выборке вторым экземпляром.
+  // С 12.2026 (В6) на дате исходной формы — её суммы (вечером дня подачи известна только она): битую сумму снимает гейт правдоподобия
   const dir2 = join(TMP, '..', '.selftest-tmp2');
   rmSync(dir2, { recursive: true, force: true });
   writeJsonGz(join(dir2, 'trades', '2021.json.gz'), {
@@ -1331,8 +1334,9 @@ ok('loadAllTrades: поправка числа акций замещает ор�
   });
   const { trades } = loadAllTrades(dir2);
   assert.equal(trades.length, 1);
-  assert.equal(trades[0].form, '4/A');
-  assert.equal(trades[0].val, 1034350);
+  assert.equal(trades[0].form, '4'); assert.equal(trades[0].famend, '2021-03-20');
+  assert.equal(trades[0].val, 258827700000);
+  assert.equal(isImplausible(trades[0]), true, 'битая сумма исходной формы — вне правдоподобия, событие снимает гейт');
   rmSync(dir2, { recursive: true, force: true });
 });
 ok('loadAllTrades: разные классы акций в одной подаче не затирают друг друга', () => {
@@ -4079,21 +4083,28 @@ rmSync(NTMP, { recursive: true, force: true });
     assert.equal(resolveAmendments([row('B1', '4', '2026-09-11', 100000), row('B2', '4', '2026-09-11', 100000)]).rows.length, 1);
   });
 
-  ok('вселенная/П8: поправка правит поля, дата — первой подачи', () => {
+  ok('вселенная/П8, В6: поправка не встаёт новым событием; на дате исходной формы — суммы исходной формы', () => {
     // CVNA: исходник 04.08, поправка 05.10 к сделке 31.07 — в списке 05.10 её быть не должно
     const r = resolveAmendments([row('O', '4', '2026-08-04', 25000, { at: '2026-08-04T18:01' }), row('F', '4/A', '2026-10-05', 25500, { orig: '2026-08-04' })]);
-    assert.equal(r.rows.length, 1);
-    assert.equal(r.rows[0].acc, 'F', 'поля — из поправки');
-    assert.equal(r.rows[0].sh, 25500);
+    assert.equal(r.rows.length, 1); assert.equal(r.replaced, 1);
+    // задание 09.12.2026, В6: вечером 04.08 известна только исходная форма — её суммы и остаются (поправка — заглядывание вперёд)
+    assert.equal(r.rows[0].acc, 'O', 'строка — исходной формы');
+    assert.equal(r.rows[0].sh, 25000, 'суммы — исходной формы');
     assert.equal(r.rows[0].fdate, '2026-08-04', 'дата — первой подачи');
-    assert.equal(r.rows[0].famend, '2026-10-05');
+    assert.equal(r.rows[0].famend, '2026-10-05', 'дата поправки — справочно');
     assert.equal(r.rows[0].at, '2026-08-04T18:01');
-    // две поправки подряд — дата остаётся первой
+    // две поправки подряд — строка исходной формы, дата последней поправки
     const two = resolveAmendments([row('O', '4', '2026-08-04', 25000), row('F1', '4/A', '2026-08-10', 25500, { orig: '2026-08-04' }), row('F2', '4/A', '2026-09-01', 26000, { orig: '2026-08-04' })]);
-    assert.deepEqual(two.rows.map(x => [x.acc, x.fdate]), [['F2', '2026-08-04']]);
-    // поправка к одной из двух исходных — замещает ту, на которую указывает
+    assert.deepEqual(two.rows.map(x => [x.acc, x.fdate, x.sh, x.famend]), [['O', '2026-08-04', 25000, '2026-09-01']]);
+    // поправка к одной из двух исходных — находит ту, на которую указывает; суммы обеих — исходные
     const pick = resolveAmendments([row('X1', '4', '2026-09-11', 5000), row('X2', '4', '2026-09-14', 3000), row('XA', '4/A', '2026-09-20', 3100, { orig: '2026-09-14' })]);
-    assert.deepEqual(pick.rows.map(x => [x.acc, x.fdate]).sort(), [['X1', '2026-09-11'], ['XA', '2026-09-14']]);
+    assert.deepEqual(pick.rows.map(x => [x.acc, x.fdate, x.sh, x.famend ?? null]).sort(), [['X1', '2026-09-11', 5000, null], ['X2', '2026-09-14', 3000, '2026-09-20']]);
+    // DKS 2021: поправка исправила 227 000 акций на 27 000 — на дате исходной формы остаётся то, что было известно тогда
+    const dks = resolveAmendments([row('D', '4', '2021-03-10', 227000), row('DA', '4/A', '2021-03-12', 27000, { orig: '2021-03-10' })]);
+    assert.deepEqual(dks.rows.map(x => [x.acc, x.sh]), [['D', 227000]]);
+    // поправка, поданная в тот же день, к вечеру уже известна — правит строку, дата и время приёма — исходной формы
+    const same = resolveAmendments([row('S0', '4', '2026-08-04', 25000, { at: '2026-08-04T16:10' }), row('S1', '4/A', '2026-08-04', 25500, { orig: '2026-08-04', at: '2026-08-04T17:40' })]);
+    assert.deepEqual(same.rows.map(x => [x.acc, x.sh, x.fdate, x.at]), [['S1', 25500, '2026-08-04', '2026-08-04T16:10']]);
     // поправка без исходника — первое раскрытие, своя дата (BPRE 29.09)
     const solo = resolveAmendments([row('S', '4/A', '2026-09-29', 1000, { orig: '2026-09-23' }), row('T', '4', '2026-10-30', 50)]);
     assert.ok(solo.rows.some(x => x.acc === 'S' && x.fdate === '2026-09-29'));
@@ -4406,7 +4417,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const { trades, stats } = loadAllTrades(d);
     assert.equal(trades.length, 2, 'исходная форма и поправка — одна строка, покупка другого лица — своя');
     const g = trades.find(r => r.val === 24628050);
-    assert.equal(g.form, '4/A'); assert.equal(g.fdate, '2022-06-14', 'поправка встала на место исходной: дата раскрытия — день первой подачи');
+    assert.equal(g.form, '4'); assert.equal(g.fdate, '2022-06-14', 'поправка нашла исходную форму: одна строка, дата раскрытия — день первой подачи');
     assert.equal(g.famend, '2022-06-15'); assert.equal(stats.replacedByAmendment, 1);
     assert.equal(ownerKeyOf({ owners: [verde, garcia] }), 1017608); assert.equal(ownerKeyOf({ owners: [] }), 0); assert.equal(ownerKeyOf({}), 0);
     rmSync(d, { recursive: true, force: true });
@@ -4421,8 +4432,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     // исходную форму подал один директор, в поправке к нему добавлен фонд с меньшим CIK: наименьший номер у двух подач разный
     let r = load([row('TM-1', [dir1]), row('TM-2', [fund, dir1], { form: '4/A', fdate: '2018-03-19', orig: '2018-03-15' }), row('TM-3', [dir2], { sh: 5000, px: 66.4, val: 332000 })]);
     assert.equal(r.trades.length, 2, 'поправка встала на место исходной формы, покупка другого директора — своя строка');
-    const g = r.trades.find(x => x.acc === 'TM-2');
+    const g = r.trades.find(x => x.acc === 'TM-1');
     assert.equal(g.fdate, '2018-03-15', 'дата раскрытия — день первой подачи'); assert.equal(g.famend, '2018-03-19');
+    assert.equal(r.trades.some(x => x.acc === 'TM-2'), false, 'поправка в данные не идёт — строка исходной формы с её суммами (В6)');
     assert.deepEqual([r.stats.replacedByAmendment, r.stats.rejoinedAmendments], [1, 1]);
     // две исходные формы разных директоров, поправка называет обоих: к которой она относится, неизвестно — ничего не трогаем
     r = load([row('TM-1', [dir1]), row('TM-3', [dir2], { sh: 5000, px: 66.4, val: 332000 }), row('TM-4', [fund, dir1, dir2], { form: '4/A', fdate: '2018-03-19', orig: '2018-03-15' })]);
