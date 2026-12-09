@@ -30,6 +30,27 @@ function cleanGroup(g, loose = false) {
   return { n: g.n, net: g.net, sum: g.sum, gross: g.gross, cost: g.cost };
 }
 
+// Мера живой проверки основного правила (бот ib840, public.py, блок check; задание 09.12.2026, Б4): накопленный перевес тройки к
+// IWM по всем живым сделкам основного правила с первого живого дня — до издержек (gross) и после (net), число сделок с мерой (n),
+// сделок без доходности IWM дня (noex) и ступени остановки бота [[сделок, порог после издержек]…]. Блока нет (бот до этой
+// правки) — null; блок не того вида — undefined: сводка не показывается целиком, как при любом неверном поле.
+function cleanCheck(c) {
+  if (c === undefined) return null;
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return undefined;
+  if (!isInt(c.n, 1e5) || !isInt(c.noex, 1e5) || !fracOrNull(c.gross, 1) || !fracOrNull(c.net, 1)) return undefined;
+  if ((c.n === 0) !== (c.gross === null) || (c.n === 0) !== (c.net === null)) return undefined;
+  if (c.n > 0 && c.net > c.gross + 3e-6) return undefined;          // издержки не отрицательны: после них не лучше, чем до
+  if (!(c.n === 0 ? c.since === null : isDate(c.since))) return undefined;
+  if (!Array.isArray(c.stages) || c.stages.length > 5) return undefined;
+  const stages = [];
+  for (const x of c.stages) {
+    if (!Array.isArray(x) || x.length !== 2 || !isInt(x[0], 1e5) || x[0] < 1 || !isFrac(x[1], 0.05)) return undefined;
+    if (stages.length && x[0] <= stages[stages.length - 1][0]) return undefined;
+    stages.push([x[0], x[1]]);
+  }
+  return { since: c.since, n: c.n, noex: c.noex, gross: c.gross, net: c.net, stages };
+}
+
 // Сводка бота → объект только из известных полей, либо null (с причиной в why.text), если хоть одно поле не того вида
 // или числа не сходятся между собой. Проверяется всё: частично верная сводка не показывается. Исключений не бросает.
 export function cleanBotSplit(raw, why = {}) {
@@ -57,6 +78,8 @@ export function cleanBotSplit(raw, why = {}) {
     if (!rule || !trial) return fail('b.rule / b.trial');
     if (total.n !== main.n + rule.n + trial.n) return fail('total.n не сумма групп');
     if (Math.abs(total.sum - (main.sum + rule.sum + trial.sum)) > EPS * (total.n + 3)) return fail('total.sum не сумма групп');
+    const check = cleanCheck(raw.check);
+    if (check === undefined) return fail('check');
     return {
       v: BOT_SPLIT_VERSION, built: new Date(raw.built).toISOString(), stage: 'live',
       since: raw.since ?? null, upTo: raw.upTo ?? null, days: raw.days, ruleScore: raw.ruleScore,
@@ -64,6 +87,7 @@ export function cleanBotSplit(raw, why = {}) {
       b: { mode: b.mode, stopped: b.stopped, signals: b.signals, would: b.would, orders: b.orders, filled: b.filled,
         slip: b.slip, delay: b.delay, rule, trial },
       total,
+      ...(check ? { check } : {}),
     };
   } catch (e) {
     return fail('сводка не разобрана: ' + (e?.message ?? e));
@@ -160,6 +184,35 @@ export function botBlockHtml(bot, stake, f) {
     + `<th title="${f.esc(moneyHint)}">на ${f.esc(f.fmtMoney(stake))} в сделке</th></tr>`
     + botRows(bot, stake).map(row).join('') + '</table>'
     + (exec ? `<div class="strip-empty">${f.esc(exec)}</div>` : '');
+}
+
+// Строка под «здоровьем сигнала» (задание 09.12.2026, Б4): счёт бота, которого «здоровье» не видит. «Здоровье» сглаживает весь
+// основной список за полгода и обрезает сделки; здесь — факт тройки бота: перевес каждой сделки к IWM, среднее по всем живым сделкам
+// без обрезки и сглаживания, и ступени, на которых бот останавливается сам. Бот без блока check — результат основного правила с
+// ногой хеджа дня (как в блоке «Бот»). Сводки нет — пусто. Форматтеры (esc, cls, fmtDate, fmtPct, plural) — страницы.
+export const BOT_CHECK_HINT = 'Перевес каждой сделки основного правила бота к IWM за день входа (открытие → закрытие, цены исполнения в аукционах — '
+  + 'они же принты), среднее по всем живым сделкам с первого живого дня, без обрезки и сглаживания. После издержек — минус комиссии '
+  + 'сделки. Стоп — правило выхода: бот останавливается до разбора, если среднее после издержек не выше порога после указанного числа сделок';
+export function botCheckLine(bot, f) {
+  const c = bot?.check;
+  const n = (k, a, b, d) => f.esc(f.plural(k, a, b, d));
+  const span = v => `<span class="${f.cls(v)}">${f.esc(f.fmtPct(v, 2))}</span>`;
+  if (c?.n > 0) {
+    const act = c.stages.filter(x => x[0] <= c.n), nxt = c.stages.find(x => x[0] > c.n);
+    const stop = [];
+    if (act.length) stop.push(`${pct(act[act.length - 1][1], 2)} и ниже`);
+    if (nxt) stop.push(`после ${nxt[0]} сделок — ${pct(nxt[1], 2)} и ниже (ещё ${nxt[0] - c.n})`);
+    return `<div class="h-bot" title="${f.esc(BOT_CHECK_HINT)}"><b>Счёт бота с ${f.esc(f.fmtDate(c.since))}</b> · ${n(c.n, 'сделка', 'сделки', 'сделок')}`
+      + ` · к IWM до издержек ${span(c.gross)} · после издержек ${span(c.net)}`
+      + (c.noex ? ` · ещё ${n(c.noex, 'сделка', 'сделки', 'сделок')} без доходности IWM дня — не в счёте` : '')
+      + (stop.length ? ` · стоп бота: ${f.esc(stop.join('; '))}` : '') + '</div>';
+  }
+  const m = bot?.main;
+  if (!c && m?.n > 0) {
+    return `<div class="h-bot" title="${f.esc('Бот ещё без меры живой проверки в сводке: пока — результат сделки основного правила с ногой хеджа дня (как в блоке «Бот»), до и после комиссий')}">`
+      + `<b>Счёт бота с ${f.esc(f.fmtDate(bot.since))}</b> · ${n(m.n, 'сделка', 'сделки', 'сделок')} · с хеджем до комиссий ${span(m.gross)} · после комиссий ${span(m.net)}</div>`;
+  }
+  return '';
 }
 
 // Комиссии — расход: показываются со знаком минус; меньше половины сотой процента — ноль без знака

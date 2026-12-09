@@ -1,7 +1,7 @@
 // Инсайдерский радар — логика интерфейса. ES-модуль, без зависимостей.
 import { PriceChart, fmtPrice, fmtInt, fmtMoney, fmtPct, fmtDate } from './charts.js';
 import { staleState } from './stale.js';
-import { pickBotSplit, botBlockHtml } from './botsplit.js';
+import { pickBotSplit, botBlockHtml, botCheckLine } from './botsplit.js';
 import { nextMarketDay, mocCutoffEt } from './calendar.js';
 
 const $ = s => document.querySelector(s);
@@ -406,6 +406,11 @@ function fpiLine(f) {
     + ` · после издержек <span class="${cls(f.iwm.net)}">${fmtPct(f.iwm.net, 2)}</span></div>`;
 }
 
+// Строка «Счёт бота» под здоровьем: сбой её разметки не должен убрать сам блок здоровья
+function botLineSafe() {
+  try { return botCheckLine(state.morning?.bot, { esc, cls, fmtPct, fmtDate, plural }); }
+  catch (e) { console.warn('строка счёта бота не нарисована:', e); return ''; }
+}
 // Здоровье сигнала (audit-840-health-2026-11-17/REPORT.md, раздел 3.7): статус и четыре числа над счётчиком, справа — z за 250 дней.
 // Методика — в руководстве (docs/ЧТО-РАБОТАЕТ.md, «Здоровье сигнала»), здесь только числа: всё считает сборка (morning.json → health).
 const H_STATUS = {
@@ -454,7 +459,9 @@ function renderHealth() {
     + cell(`живые данные с ${esc(fmtDate(h.from))}`, esc(plural(lv.n ?? 0, 'сделка', 'сделки', 'сделок')),
       `${fmtPct(lv.net, 2)} после издержек · t ${lv.tDays === null || lv.tDays === undefined ? '—' : lv.tDays.toFixed(1)}`,
       `Все сделки основного списка с ${fmtDate(h.from)}, к IWM после издержек каждой сделки, без сделок, открывшихся выше лимита LOO +10%`)
-    + `</div><div class="h-note"><span class="h-note-long">Статус меняется, только когда перевес за полгода заметно ниже исторического: плохая неделя его не сдвигает. </span>`
+    // счёт бота рядом со здоровьем (Б4): факт тройки бота без обрезки и сглаживания и ступени его остановки (web/botsplit.js)
+    + '</div>' + botLineSafe()
+    + `<div class="h-note"><span class="h-note-long">Статус меняется, только когда перевес за полгода заметно ниже исторического: плохая неделя его не сдвигает. </span>`
     + `Методика — <a href="${GUIDE_URL}#${encodeURIComponent('здоровье-сигнала')}" target="_blank" rel="noopener">в руководстве</a>.</div>`;
 }
 

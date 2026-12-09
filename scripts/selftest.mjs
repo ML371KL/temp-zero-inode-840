@@ -19,7 +19,7 @@ import { isSecClosed, isMarketClosed } from './lib/calendar.mjs';
 import * as buildCalendar from './lib/calendar.mjs';
 import * as webCalendar from '../web/calendar.js';
 import { missedSecDays, staleState, DEADLINE_NY_HOUR, STALE_MIN_MISSED } from '../web/stale.js';
-import { cleanBotSplit, pickBotSplit, botSplitFresh, botRows, botExecLine, botBlockHtml } from '../web/botsplit.js';
+import { cleanBotSplit, pickBotSplit, botSplitFresh, botRows, botExecLine, botBlockHtml, botCheckLine } from '../web/botsplit.js';
 import { attachBotSplit, attachBotSplitFile, BOT_SPLIT_FILE, BOT_SPLIT_MAX_BYTES } from './lib/botsplit.mjs';
 import { main as morningMain, liveVerdict, reconcileStage, d0Verdict } from './vps/morning-build.mjs';
 import { parseFeedJournal, loadFeed, pruneFeed, feedFile, reconcile, mergeFeedRows, parseAtom, filingPath } from './lib/feed.mjs';
@@ -2705,6 +2705,48 @@ ok('сводка бота: образец, записанный самим бо�
   assert.deepEqual(botRows(c, 1e4).map(r => [r.key, r.n, Math.round(r.money)]), [['main', 4, 66], ['rule', 1, 71], ['trial', 1, -33], ['total', 6, 104]]);
   assert.deepEqual(botRows(c, 1e4).map(r => [r.gross, r.cost, r.net]), [[0.002162, 0.000523, 0.001639], [0.0075, 0.0004, 0.0071], [-0.0029, 0.0004, -0.0033], [0.002208, 0.000482, 0.001726]]);
 });
+// Б4 (задание 09.12.2026): мера живой проверки бота — блок check сводки; строка «Счёт бота» под здоровьем сигнала
+const BS_CHECK = { since: '2026-11-16', n: 44, noex: 0, gross: -0.001992, net: -0.002683, stages: [[120, -0.0038], [200, -0.0023]] };
+const bsF = {
+  esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+  cls: v => (v === null || v === undefined ? '' : v > 0 ? 'pos' : v < 0 ? 'neg' : ''),
+  fmtDate: iso => iso.split('-').reverse().join('.'), fmtPct: (v, d) => (v * 100).toFixed(d) + '%',
+  plural: (n, a, b, c) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? a : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? b : c}`,
+};
+ok('сводка бота: блок check (мера живой проверки) проходит белый список; без блока — как раньше; неверный снимает сводку', () => {
+  const c = cleanBotSplit(bsSplit({ check: BS_CHECK }));
+  assert.deepEqual(c.check, BS_CHECK);
+  assert.equal('check' in cleanBotSplit(bsSplit()), false, 'бот до правки: блока нет, ключа нет');
+  const empty = { since: null, n: 0, noex: 0, gross: null, net: null, stages: [[120, -0.0038]] };
+  assert.deepEqual(cleanBotSplit(bsSplit({ check: empty })).check, empty);
+  // лишние поля блока отбрасываются
+  assert.deepEqual(Object.keys(cleanBotSplit(bsSplit({ check: { ...BS_CHECK, account: 'U1234567' } })).check), ['since', 'n', 'noex', 'gross', 'net', 'stages']);
+  for (const [bad, what] of [
+    [null, 'null'], [[], 'массив'], [{ ...BS_CHECK, n: -1 }, 'n'], [{ ...BS_CHECK, n: 1.5 }, 'n дробное'], [{ ...BS_CHECK, gross: null }, 'gross при сделках'],
+    [{ ...BS_CHECK, n: 0 }, 'среднее без сделок'], [{ ...BS_CHECK, net: 0.5 }, 'после издержек лучше, чем до'], [{ ...BS_CHECK, since: '16.11.2026' }, 'since'],
+    [{ ...BS_CHECK, since: null }, 'since при сделках'], [{ ...BS_CHECK, stages: [[200, -0.0023], [120, -0.0038]] }, 'ступени не по росту'],
+    [{ ...BS_CHECK, stages: [[120, -0.38]] }, 'порог в процентах'], [{ ...BS_CHECK, stages: [[0, -0.0038]] }, 'ступень 0'], [{ ...BS_CHECK, stages: [[120]] }, 'не пара'],
+    [{ ...BS_CHECK, stages: 'x' }, 'не список'], [{ ...BS_CHECK, noex: '1' }, 'noex'],
+  ]) {
+    const why = {};
+    assert.equal(cleanBotSplit(bsSplit({ check: bad }), why), null, what);
+    assert.equal(why.text, 'check', what);
+  }
+});
+ok('сводка бота: строка «Счёт бота» под здоровьем — факт, ступень стопа, запасной вид без блока check', () => {
+  const line = botCheckLine(cleanBotSplit(bsSplit({ check: BS_CHECK })), bsF);
+  assert.match(line, /^<div class="h-bot" title="[^"]+"><b>Счёт бота с 16\.11\.2026<\/b> · 44 сделки · к IWM до издержек <span class="neg">-0\.20%<\/span> · после издержек <span class="neg">-0\.27%<\/span> · стоп бота: после 120 сделок — -0\.38% и ниже \(ещё 76\)<\/div>$/);
+  const mid = botCheckLine(cleanBotSplit(bsSplit({ check: { ...BS_CHECK, n: 150, noex: 2 } })), bsF);
+  assert.match(mid, /150 сделок · .* · ещё 2 сделки без доходности IWM дня — не в счёте · стоп бота: -0\.38% и ниже; после 200 сделок — -0\.23% и ниже \(ещё 50\)/);
+  assert.match(botCheckLine(cleanBotSplit(bsSplit({ check: { ...BS_CHECK, n: 250 } })), bsF), /стоп бота: -0\.23% и ниже<\/div>$/);
+  // бот до правки: результат основного правила с ногой хеджа
+  assert.match(botCheckLine(cleanBotSplit(bsSplit()), bsF), /<b>Счёт бота с 16\.11\.2026<\/b> · 11 сделок · с хеджем до комиссий <span class="pos">0\.35%<\/span> · после комиссий <span class="pos">0\.31%<\/span><\/div>$/);
+  // сделок с мерой нет или сводки нет — строки нет
+  assert.equal(botCheckLine(cleanBotSplit(bsSplit({ check: { since: null, n: 0, noex: 0, gross: null, net: null, stages: [] } })), bsF), '');
+  assert.equal(botCheckLine(null, bsF), '');
+  assert.equal(botCheckLine(cleanBotSplit(bsEmpty()), bsF), '');
+  assert.ok(!/NaN|undefined|null/.test(line));
+});
 ok('сводка бота: разметка блока исполняется без браузера — всё из сводки экранируется, пустых и «NaN» ячеек нет', () => {
   const f = {
     esc: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
@@ -2738,7 +2780,10 @@ ok('сводка бота: разметка блока исполняется б
 });
 ok('сводка бота: страница рисует блок через web/botsplit.js, прячет его без сводки, и сбой блока не трогает таблицу дня', () => {
   const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8'), html = readFileSync(join(ROOT, 'web', 'index.html'), 'utf8');
-  assert.match(app, /import \{ pickBotSplit, botBlockHtml \} from '\.\/botsplit\.js';/);
+  assert.match(app, /import \{ pickBotSplit, botBlockHtml, botCheckLine \} from '\.\/botsplit\.js';/);
+  // строка «Счёт бота» под здоровьем (Б4) — через обёртку: её сбой не убирает блок здоровья
+  assert.match(app, /function botLineSafe\(\) \{\s+try \{ return botCheckLine\(state\.morning\?\.bot, \{ esc, cls, fmtPct, fmtDate, plural \}\); \}\s+catch/);
+  assert.match(app, /\+ '<\/div>' \+ botLineSafe\(\)/);
   assert.match(app, /try \{ best\.bot = pickBotSplit\(got, Date\.now\(\)\); \} catch \{ best\.bot = null; \}/, 'сводка берётся из любого ответа; её сбой не срывает список');
   assert.match(app, /const box = \$\('#m-bot'\);\s+if \(!box\) return;/, 'нет блока в разметке (старая index.html из кэша) — не ошибка');
   assert.match(app, /if \(!b\) \{ box\.hidden = true; box\.innerHTML = ''; return; \}/);
