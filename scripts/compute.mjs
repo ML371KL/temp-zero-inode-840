@@ -18,7 +18,7 @@ import {
   Panel, monthlyFromDaily, portfolioSeries, universeSeries, pairedDiff, turnover,
   factorAlpha, factorSeries, vsBenchmark, pathStats, neweyWestT, annualize, rfOf,
 } from './lib/portfolio.mjs';
-import { loadAllTrades, loadTickerRef, resolveTicker, resolveClass, lowsTicker, issuerCategory, plausibleTicker } from './lib/universe.mjs';
+import { loadAllTrades, loadTickerRef, resolveTicker, resolveClass, lowsTicker, lowsKeys, issuerCategory, plausibleTicker } from './lib/universe.mjs';
 import { applyGates, isPlanned, isNonCommon, DROP_LABELS, UNITS_TOL } from './lib/gates.mjs';
 import { buildOwnerGroups, isPersonOwner, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection } from './lib/routine.mjs';
@@ -301,6 +301,8 @@ function forward(row, s) {
 
 // Минимумы дня для гейта discount. Пусто — гейт работает по прежнему правилу.
 const lowsMap = readLows(DATA);
+// Минимум дня сделки строки из слоя: ключи lowsKeys по порядку — тикер ряда строки, затем прежнее написание формы (ревью #36, п. 5)
+const lowsOf = r => { for (const k of lowsKeys(r, r.T, ref)) { const v = lowsMap.get(`${k}|${r.tdate}`); if (v !== undefined) return v; } return null; };
 if (lowsMap.size) console.log(`[compute] слой минимумов: ${lowsMap.size} дат`);
 const noPriceTickers = new Set(), pricedTickers = new Set();
 const unitsMismatch = new Set();
@@ -447,7 +449,7 @@ for (const r of buys) {
     // признак эмитента; отсеивается только строка, чья собственная цена не сходится с котировкой (lib/gates.mjs, unitsRowMismatch)
     unitsMismatch: unitsMismatch.has(r.T),
     // ключ слоя — тикер формы, а у строки другого класса того же эмитента — тикер строки: закрытие и минимум одного ряда (Б1)
-    lows: lowsMap.get(`${lowsTicker(r, r.T, ref)}|${r.tdate}`) ?? null,
+    lows: lowsOf(r),
   });
 }
 
@@ -670,7 +672,7 @@ if (PLAN) {
     for (const r of buys) {
       const lt = lowsTicker(r, r.T, ref);
       if (r.fdate !== listFor || !(r.val >= MORNING.minVal) || isNonCommon(r.sec) || !plausibleTicker(lt) || r.tdate < cut) continue;
-      if (!lowsMap.has(`${lt}|${r.tdate}`) && !(lows[lt] ??= []).includes(r.tdate)) lows[lt].push(r.tdate);
+      if (!lowsKeys(r, r.T, ref).some(k => lowsMap.has(`${k}|${r.tdate}`)) && !(lows[lt] ??= []).includes(r.tdate)) lows[lt].push(r.tdate);
     }
     for (const t of Object.keys(lows)) if (!lows[t].length) delete lows[t];
   }

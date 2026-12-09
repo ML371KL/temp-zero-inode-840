@@ -33,7 +33,7 @@ import { applyGates, isPlanned, isNonCommon, isImplausible } from './lib/gates.m
 import { isEntityName, isPersonOwner, buildOwnerGroups, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection, typicalBuyValue } from './lib/routine.mjs';
 import { classifyFootnotes, rowFootnoteFlags } from './lib/footnotes.mjs';
-import { loadAllTrades, issuerCategory, resolveTicker, resolveClass, classCandidates, classFetchTickers, classListings, formTokens, normTicker, classLetter, lowsTicker, foreignTicker } from './lib/universe.mjs';
+import { loadAllTrades, issuerCategory, resolveTicker, resolveClass, classCandidates, classFetchTickers, classListings, formTokens, normTicker, classLetter, lowsTicker, foreignTicker, lowsKeys } from './lib/universe.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 process.env.MORNING_URL = 'http://127.0.0.1:9';        // отметки писем (notify.mjs) в тестах не уходят в боевой воркер
@@ -782,6 +782,21 @@ ok('issuerCategory: у мёртвого эмитента площадка бер
     assert.deepEqual(resolveClass(named, ref3, closeAt({ KCHV: 10.03 }), { ranges: rng }), { T: 'KCHV', how: 'price' });
     // тикера нет в справочнике (LSXMK: класс ушёл, ряд остался) — чужим не считается, как раньше
     assert.equal(foreignTicker(row(1560385, 'LSXMK', 'Series C Liberty SiriusXM Common Stock', 29.22, '2024-03-05'), ref, 'LSXMK'), false);
+  });
+
+  ok('классы акций (ревью #36, п. 5): тикер формы в другом написании («BH.A», «BRK/B») — ключ слоя минимумов по ряду строки, прежнее написание — запасной', () => {
+    const refB = parseTickerRef({ fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+      [1067983, 'BERKSHIRE HATHAWAY INC', 'BRK-B', 'NYSE'], [1067983, 'BERKSHIRE HATHAWAY INC', 'BRK-A', 'NYSE'], [1326801, 'Meta Platforms', 'META', 'Nasdaq'],
+    ] });
+    // «BH.A» — тот же класс A, что ряд BH-A: под ним lows.mjs добирает минимумы кандидатов
+    assert.equal(lowsTicker(row(1726173, 'BH.A', 'Class A common stock', 1823.63), 'BH-A', ref), 'BH-A');
+    assert.deepEqual(lowsKeys(row(1726173, 'BH.A', 'Class A common stock', 1823.63), 'BH-A', ref), ['BH-A', 'BH.A'], 'слой до 12.2026 — под «BH.A»');
+    assert.equal(lowsTicker(row(1067983, 'BRK/B', 'Class B Common Stock', 455.1), 'BRK-B', refB), 'BRK-B');
+    // тот же тикер в том же написании — один ключ
+    assert.deepEqual(lowsKeys(row(1726173, 'BH', 'Class B common stock', 364.23), 'BH', ref), ['BH']);
+    // один листинг у эмитента — ключ прежний, по тикеру формы
+    assert.deepEqual(lowsKeys(row(1326801, 'META', 'Class A Common Stock', 250), 'META', refB), ['META']);
+    assert.deepEqual(lowsKeys(row(1326801, 'FB', 'Class A Common Stock', 249.5), 'META', refB), ['FB']);
   });
 
   ok('классы акций: ряды для загрузки и ключ слоя минимумов', () => {

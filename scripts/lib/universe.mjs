@@ -330,12 +330,20 @@ export function resolveClass(row, ref, closeAt, { ranges = null, nonCommon = nul
 // Ключ слоя минимумов дня (reference/lows.csv.gz: тикер ФОРМЫ и дата) для строки с тикером T. Слой собран по тикеру формы, поэтому
 // у переименований (FB → META) и тикеров вне справочника ключ прежний. Но если форма называет нынешний листинг эмитента, а ряд строки —
 // другой класс (форма «BH», класс A), минимум дня — ряда строки: гейт сравнивает цену формы с закрытием и минимумом одного ряда.
+// Форма пишет тот же тикер в другом виде («BH.A», «BRK/B»), и он — листинг эмитента: ключ — T (ревью #36, п. 5), под ним lows.mjs
+// добирает минимумы кандидатов; старые строки слоя под написанием формы читает запасной ключ (lowsKeys).
 export function lowsTicker(row, T, ref) {
   const toks = formTokens(row.t);
-  if (toks.length === 1 && bare(toks[0]) === bare(T)) return row.t;
   const listings = classListings(ref.get(row.cik));
+  if (toks.length === 1 && bare(toks[0]) === bare(T)) return listings?.some(l => bare(l) === bare(T)) ? T : row.t;
   if (listings && toks.some(x => listings.some(l => bare(l) === bare(x)))) return T;
   return row.t;
+}
+// Ключи слоя минимумов строки по порядку: lowsTicker и, если это тот же тикер в другом написании, — тикер формы (слой до 12.2026
+// хранил «BH.A» и «LGF.B» под написанием формы)
+export function lowsKeys(row, T, ref) {
+  const lt = lowsTicker(row, T, ref);
+  return lt !== row.t && row.t && bare(row.t) === bare(lt) ? [lt, row.t] : [lt];
 }
 
 // 'listed' — NYSE/Nasdaq/CBOE сейчас; 'otc' — исключаем; 'unknown' — площадка неизвестна.
