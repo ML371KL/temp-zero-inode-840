@@ -2780,7 +2780,7 @@ const bsF = {
   fmtDate: iso => iso.split('-').reverse().join('.'), fmtPct: (v, d) => (v * 100).toFixed(d) + '%',
   plural: (n, a, b, c) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? a : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? b : c}`,
 };
-ok('сводка бота: блок check (мера живой проверки) проходит белый список; без блока — как раньше; неверный снимает сводку', () => {
+ok('сводка бота: блок check (мера живой проверки) проходит белый список; без блока — как раньше; неверный отбрасывается один (ревью #36, п. 7)', () => {
   const c = cleanBotSplit(bsSplit({ check: BS_CHECK }));
   assert.deepEqual(c.check, BS_CHECK);
   assert.equal('check' in cleanBotSplit(bsSplit()), false, 'бот до правки: блока нет, ключа нет');
@@ -2796,9 +2796,18 @@ ok('сводка бота: блок check (мера живой проверки)
     [{ ...BS_CHECK, stages: 'x' }, 'не список'], [{ ...BS_CHECK, noex: '1' }, 'noex'],
   ]) {
     const why = {};
-    assert.equal(cleanBotSplit(bsSplit({ check: bad }), why), null, what);
-    assert.equal(why.text, 'check', what);
+    assert.deepEqual(cleanBotSplit(bsSplit({ check: bad }), why), cleanBotSplit(bsSplit()), what + ': остальная сводка — как у бота без блока');
+    assert.equal(why.text, undefined, what); assert.match(why.check, /check/, what);
   }
+  // на странице — запасной вид строки «Счёт бота» (основное правило с хеджем); в журнале сервера — пометка об отброшенном блоке
+  const bad = bsSplit({ check: { ...BS_CHECK, n: -1 } });
+  assert.match(botCheckLine(cleanBotSplit(bad), bsF), /с хеджем до комиссий/);
+  const k = attachBotSplit(JSON.stringify({ listFor: '2026-11-20', days: [] }), JSON.stringify(bad), BS_NOW);
+  assert.equal(k.attached, true); assert.match(k.note, /блок check не того вида — отброшен/);
+  assert.equal('check' in JSON.parse(k.text).bot, false);
+  // остальные поля по-прежнему снимают всю сводку
+  const why = {};
+  assert.equal(cleanBotSplit(bsSplit({ check: BS_CHECK, days: -1 }), why), null); assert.equal(why.text, 'days');
 });
 ok('сводка бота: строка «Счёт бота» под здоровьем — факт, ступень стопа, запасной вид без блока check', () => {
   const line = botCheckLine(cleanBotSplit(bsSplit({ check: BS_CHECK })), bsF);
