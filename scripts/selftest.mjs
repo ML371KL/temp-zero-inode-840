@@ -5160,6 +5160,35 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     } finally { rmSync(base, { recursive: true, force: true }); }
   });
 
+  ok('ревью #36, п. 4: план сервера просит бар D0 у всех кандидатов в класс строк дня, а не только у выбранного', () => {
+    // Сделка в день подачи: класс выбирается по закрытию D. Сервер в 22:03 видит ряды до D−1, GitHub позже — с закрытием D; без бара
+    // D0 у второго класса две сборки могли выбрать разный класс
+    const base = join(ROOT, '.selftest-class-plan');
+    rmSync(base, { recursive: true, force: true }); mkdirSync(join(base, 'state'), { recursive: true });
+    const days = bizDays('2024-01-02', today), FB = days.filter(d => d <= addDaysIso(today, -6)).at(-1);
+    const ser = px => days.map(d => [d, px, px, 1e6]);
+    for (const b of ['SPY', 'IWM']) writePriceCache(base, b, ser(100));
+    writeJson(join(base, 'reference', 'tickers.json'), { 1726173: { ticker: 'BH-A', exchange: 'NYSE', name: 'Biglari Holdings Inc.', all: [['BH-A', 'NYSE'], ['BH', 'NYSE']] } });
+    writeJsonGz(join(base, 'trades', 'live.json.gz'), { v: SHARD_VERSION, amend: [], trades: [
+      T({ acc: 'CL1', cik: 1726173, t: 'BH', sec: 'Class B Common Stock', fdate: FB, tdate: FB, owners: ceo, code: 'P', sh: 3000, px: 361, val: 1083000, own: 1e5 })] });
+    writeJson(join(base, 'state', 'live.json'), { schema: SHARD_VERSION, lastDay: FB, coverage: { [FB]: { status: 'complete', indexed: 1, collected: 1, pending: 0, at: 'x' } } });
+    const plan = () => {
+      execFileSync(process.execPath, [join(ROOT, 'scripts', 'compute.mjs'), '--data', base, '--site', join(base, 'site'), '--only-morning', '--plan', join(base, 'plan.json')], { stdio: 'pipe' });
+      return readJson(join(base, 'plan.json'));
+    };
+    try {
+      // у обоих классов ряды кончаются на D−1 (ветка data в 22:03)
+      writePriceCache(base, 'BH-A', ser(1800).filter(r => r[0] < FB)); writePriceCache(base, 'BH', ser(360).filter(r => r[0] < FB));
+      let p = plan();
+      assert.equal(p.d0, FB);
+      assert.deepEqual(Object.keys(p.bars).sort(), ['BH', 'BH-A'], 'бар D0 — у обоих классов эмитента');
+      // у класса A бар D0 уже есть (прогон GitHub) — он в перекачке, класс B — в докачке
+      writePriceCache(base, 'BH-A', ser(1800));
+      p = plan();
+      assert.deepEqual(Object.keys(p.bars), ['BH']); assert.ok(p.fresh.bars.includes('BH-A'), JSON.stringify(p.fresh));
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
   ok('B6: сверка двух сборок сравнивает и крупнейшую покупку события (12.11.2026: COHR $223 тыс. у сервера, $997 тыс. у GitHub при том же скоре)', () => {
     const { mxDiffers, MX_TOL } = morningLib;
     const r = (t, score, mx, val = mx) => ({ t, name: t, score, main: score >= 2, mx, val });

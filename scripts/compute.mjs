@@ -18,7 +18,7 @@ import {
   Panel, monthlyFromDaily, portfolioSeries, universeSeries, pairedDiff, turnover,
   factorAlpha, factorSeries, vsBenchmark, pathStats, neweyWestT, annualize, rfOf,
 } from './lib/portfolio.mjs';
-import { loadAllTrades, loadTickerRef, resolveTicker, resolveClass, lowsTicker, lowsKeys, issuerCategory, plausibleTicker } from './lib/universe.mjs';
+import { loadAllTrades, loadTickerRef, resolveTicker, resolveClass, classFetchTickers, lowsTicker, lowsKeys, issuerCategory, plausibleTicker } from './lib/universe.mjs';
 import { applyGates, isPlanned, isNonCommon, DROP_LABELS, UNITS_TOL } from './lib/gates.mjs';
 import { buildOwnerGroups, isPersonOwner, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection } from './lib/routine.mjs';
@@ -658,10 +658,15 @@ if (PLAN) {
   if (listFor && d0) {
     for (const r of buys) {
       if (r.fdate !== listFor || !(r.val >= MORNING.minVal) || isNonCommon(r.sec)) continue;
-      const s = series(r.T);
-      const last = s?.length ? s[s.length - 1][0] : null;
-      if (!s?.some(x => x[0] === d0)) bars[r.T] = { last };   // нужен именно бар D0 (кэш мог уйти и дальше него)
-      else if (!fresh.bars.includes(r.T)) fresh.bars.push(r.T);
+      // Бар D0 — у тикера строки и у всех кандидатов в класс (Б1; ревью #36, п. 4): сервер в 22:03 видит ряды ветки data до D−1, GitHub
+      // позже — с закрытием D; класс сделки дня D выбирается по закрытию D, и без бара D0 у всех кандидатов две сборки могли выбрать
+      // разный класс
+      for (const t of new Set([r.T, ...classFetchTickers(r, ref, symRanges)])) {
+        const s = series(t);
+        const last = s?.length ? s[s.length - 1][0] : null;
+        if (!s?.some(x => x[0] === d0)) bars[t] = { last };   // нужен именно бар D0 (кэш мог уйти и дальше него)
+        else if (!fresh.bars.includes(t)) fresh.bars.push(t);
+      }
     }
   }
   // Минимумы дня сделок из форм дня listFor, которых нет в слое reference/lows.csv.gz: ключ слоя — тикер ФОРМЫ и дата сделки (как у
