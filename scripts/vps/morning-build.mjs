@@ -6,7 +6,7 @@
 //        [--date ГГГГ-ММ-ДД] [--once] [--dry-run] [--no-letter] [--no-sync] [--no-live] [--no-index-check] [--data DIR]
 //
 // Шаги одной попытки (завершённые шаги в повторе не повторяются; попытки каждые --interval секунд до --until по Нью-Йорку):
-//   1. индекс EDGAR за день D опубликован (form.ГГГГММДД.idx)          — нет: ждём; D — праздник SEC: выходим без тревоги
+//   1. индекс EDGAR за день D опубликован (form.ГГГГММДД.idx; с 07.12.2026 — index.ГГГГММДД.json)          — нет: ждём; D — праздник SEC: выходим без тревоги
 //   2. ветка data (анонимный shallow-fetch открытого репозитория)      — в $STATE/repo, каждый раз чистое дерево
 //   3. scripts/live.mjs: формы дня D                                   — SEC с VPS, ~0,2 с на форму
 //   4. бары SPY и IWM за D и открытия дня входа                         — через воркер /bars (Yahoo с адреса VPS не трогаем); перекачиваются всегда
@@ -29,7 +29,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readJson, writeJson, readJsonGz, writeJsonGz, addDaysIso, SEC_UA } from '../lib/util.mjs';
-import { fetchDayIndex, uniqueFilings, edgarBase, SHARD_VERSION, PARSER_REV } from '../lib/edgar.mjs';
+import { fetchDayIndex, dayIndexUrls, uniqueFilings, edgarBase, SHARD_VERSION, PARSER_REV } from '../lib/edgar.mjs';
 import { FEED, loadFeed, reconcile, mergeFeedRows, feedFormUsable, feedFormStale } from '../lib/feed.mjs';
 import { coverageEntry } from '../lib/livecal.mjs';
 import { nyWall, nyToMs } from '../lib/nytime.mjs';
@@ -84,15 +84,22 @@ export function d0Verdict(plan, day, lastChance = false) {
 const node = (script, args, o) => run(process.execPath, ['--max-old-space-size=3072', join(CODE, script), ...args], { cwd: CODE, label: script, ...o });
 
 // ---------- шаги ----------
-export async function indexAvailable(day) {
-  const ymd = day.replace(/-/g, ''), q = Math.floor((Number(day.slice(5, 7)) - 1) / 3) + 1;
+// Есть ли дневной индекс SEC за day: index.ГГГГММДД.json (с 07.12.2026), иначе form.ГГГГММДД.idx (lib/edgar.mjs, dayIndexUrls). true — есть,
+// false — нет ни того, ни другого (403/404 хранилища), null — SEC не ответила определённо (.idx спрашиваем, только если .json точно нет).
+async function headStatus(url) {
   try {
-    const r = await fetch(`${edgarBase()}/Archives/edgar/daily-index/${day.slice(0, 4)}/QTR${q}/form.${ymd}.idx`,
-      { method: 'HEAD', headers: { 'User-Agent': SEC_UA }, signal: AbortSignal.timeout(20000) });
+    const r = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': SEC_UA }, signal: AbortSignal.timeout(20000) });
     if (r.status === 200) return true;
     if (r.status === 404 || r.status === 403) return false;       // SEC отвечает 403 на то, чего нет
     return null;
   } catch { return null; }
+}
+export async function indexAvailable(day) {
+  const urls = dayIndexUrls(day);
+  const json = await headStatus(urls.json);
+  // SEC не ответила определённо — второй адрес не спрашиваем: это та же SEC, а проба на последней попытке ограничена по времени
+  if (json !== false) return json;
+  return headStatus(urls.idx);
 }
 // До tries проб подряд, пока SEC не ответит определённо (есть индекс / нет индекса); null — не ответила ни разу
 export async function indexProbe(day, tries = 1) {

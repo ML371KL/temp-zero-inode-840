@@ -7,7 +7,7 @@
 import { politeFetch, parseTsv, secDate, num, isIsoDate } from './util.mjs';
 import { zipExtract } from './zip.mjs';
 import { rowFootnoteFlags, holdingFootnoteFlags, fnIds } from './footnotes.mjs';
-import { parseFpiIdx } from './fpi.mjs';
+import { parseFpiIdx, FPI_FORM_RE, fullIndexUrl, fullIndexText } from './fpi.mjs';
 
 export const SHARD_VERSION = 3;
 // Ревизия разбора уже собранных строк (сноски, даты). Рост номера НЕ сбрасывает шард и не задерживает
@@ -296,16 +296,106 @@ export function uniqueFilings(entries) {
 // Корень архива EDGAR. Переопределяется только самотестами (EDGAR_BASE — локальный сервер).
 export const edgarBase = () => process.env.EDGAR_BASE ?? 'https://www.sec.gov';
 
-// Дневной индекс. entries === null — файла нет (праздник или ещё не вышел: SEC отвечает 403 хранилища).
-// Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и «не достучались» — разные вещи.
-export async function fetchDayIndex(iso, { retries = 4 } = {}) {
+// Дневной индекс SEC: до 04.12.2026 — form.ГГГГММДД.idx; с 07.12.2026 form, master, crawler и sitemap за день SEC не выкладывает, есть
+// index.ГГГГММДД.json — массив подач { cik, companyName, formType, dateFiled, fileName, url } с теми же строками, что были в form.idx (по
+// строке на эмитента и на каждого подателя; совпадает строка в строку с company.ГГГГММДД.idx, который SEC выкладывает и сейчас). За 07–08.12 —
+// 1 201 и 1 249 строк форм 4 и 4/A, 580 и 598 подач. Без .json прогон с датой следующих суток помечал будний день «праздником SEC»
+// (livecal.mjs, missingIndexVerdict), и его формы в историю не попадали.
+export function dayIndexUrls(iso) {
   const [y, m, d] = iso.split('-');
-  const qtr = 'QTR' + Math.ceil(Number(m) / 3);
-  const url = `${edgarBase()}/Archives/edgar/daily-index/${y}/${qtr}/form.${y}${m}${d}.idx`;
-  const { status, body } = await politeFetch(url, { as: 'text', retries });
-  if (!body) return { status, entries: null };
+  const dir = `${edgarBase()}/Archives/edgar/daily-index/${y}/QTR${Math.ceil(Number(m) / 3)}`;
+  return { idx: `${dir}/form.${y}${m}${d}.idx`, json: `${dir}/index.${y}${m}${d}.json` };
+}
+const DAY_IDX_PATH_RE = /^edgar\/data\/\S+\.txt$/;
+// Разбор index.ГГГГММДД.json -> те же { entries, fpi }, что parseFormIdx и parseFpiIdx дают по form.idx, и bad — сколько строк не того вида
+// пропущено (form.idx к таким строкам так же терпим: они просто не совпадают с образцом). Исключение — «индекс не скачался», а не пустой
+// день: это не JSON или не массив (страница ошибки с кодом 200), либо строк не того вида половина и больше или ни одной формы 4 при битых
+// строках — SEC сменила вид файла (переименовала поле): день не должен тихо закрыться пустым, сборка встаёт с ошибкой в покрытии.
+// День без единой формы 4 при годных строках решает прогон (live.mjs).
+export function parseDayIndexJson(text) {
+  let rows;
+  try { rows = JSON.parse(text); } catch (e) { throw new Error(`дневной индекс JSON не разобран: ${e.message}`); }
+  if (!Array.isArray(rows)) throw new Error('дневной индекс JSON не того вида: не массив');
+  const entries = [], fpi = [];
+  let bad = 0;
+  for (const r of rows) {
+    if (!r || typeof r.formType !== 'string' || typeof r.fileName !== 'string') { bad++; continue; }
+    const form = r.formType.trim(), path = r.fileName.trim(), cik = Number(r.cik);
+    if (!Number.isInteger(cik) || cik <= 0 || cik >= 1e10) { bad++; continue; }
+    if ((form === '4' || form === '4/A') && DAY_IDX_PATH_RE.test(path)) entries.push({ form, cik, path, acc: accOfPath(path) });
+    else if (FPI_FORM_RE.test(form)) {
+      const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(String(r.dateFiled ?? '').trim());
+      if (m) fpi.push({ cik, date: `${m[1]}-${m[2]}-${m[3]}` });
+    }
+  }
+  if (bad && (!entries.length || bad * 2 >= rows.length)) {
+    throw new Error(`дневной индекс JSON: строк не того вида ${bad} из ${rows.length}, форм 4 — ${entries.length}: похоже, SEC сменила вид файла`);
+  }
+  return { entries, fpi, bad };
+}
+
+// Запасной источник дня — квартальный индекс full-index/ГГГГ/QTRn/form.gz. С 08.12.2026 ≈ 23:15 ET хранилище SEC отвечает 403 и на
+// index.ГГГГММДД.json, а квартальный индекс SEC обновляет каждую ночь (≈ 22:09 ET), и в нём те же строки: за 07–08.12 — 1 201 и 1 248 строк
+// форм 4 и 4/A против 1 201 и 1 249 в index.ГГГГММДД.json. День берётся по колонке «Date Filed» (в full-index даты с дефисами). День есть,
+// если шапка «Last Data Received» не раньше него и за этот день в индексе есть хоть одна форма 4; иначе — «индекса нет» (праздник или ещё не
+// вышел — решает прогон, как для дневного файла). Шапку не разобрать — последний день файла не берётся: он может быть неполным, если SEC
+// обновит файл посреди дня. Файл 3–6 МБ сжатый: за процесс качается один раз на квартал; сбой загрузки тоже запоминается до конца процесса
+// (следующий день прогона не ждёт тот же таймаут — «не достучались» для него сразу).
+const MONTHS = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+export function fullIndexLastDay(text) {
+  const m = /Last Data Received:\s+([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),\s+(\d{4})/.exec(String(text ?? '').slice(0, 4000));
+  const mon = m && MONTHS[m[1].toLowerCase()];
+  return mon ? `${m[3]}-${mon}-${m[2].padStart(2, '0')}` : null;
+}
+const IDX_DATE_RE = /\s(\d{4})-?(\d{2})-?(\d{2})\s+edgar\/data\/\S+\s*$/;
+export function parseFullIndexDay(text, iso) {
+  const last = fullIndexLastDay(text);
+  if (last && last < iso) return null;
+  const lines = [];
+  let maxDate = '';
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    const m = IDX_DATE_RE.exec(line);
+    if (!m) continue;
+    const d = `${m[1]}-${m[2]}-${m[3]}`;
+    if (d > maxDate) maxDate = d;
+    if (d === iso) lines.push(line);
+  }
+  if (!last && maxDate && iso >= maxDate) return null;
+  const day = lines.join('\n');
+  const entries = parseFormIdx(day);
+  return entries.length ? { entries, fpi: parseFpiIdx(day), lastData: last } : null;
+}
+const fullIndexCache = new Map();
+function fullIndexOf(iso, retries) {
+  const [y, m] = iso.split('-');
+  const url = fullIndexUrl(edgarBase(), y, Math.ceil(Number(m) / 3));
+  if (!fullIndexCache.has(url)) {
+    const p = politeFetch(url, { retries, timeoutMs: 60000 }).then(r => (r.body ? fullIndexText(r.body) : null));
+    p.catch(() => {});   // неудача остаётся в кэше: повторные вызовы в этом процессе сразу получают то же исключение
+    fullIndexCache.set(url, p);
+  }
+  return fullIndexCache.get(url);
+}
+
+// Дневной индекс. Порядок: index.ГГГГММДД.json → form.ГГГГММДД.idx → квартальный full-index (запасной, только с fullFallback: его передаёт
+// сборка GitHub для прошедших дней — ночная сборка на сервере квартальные файлы не качает, её ждёт список). entries === null — дня нет ни
+// в одном (праздник или ещё не вышел: SEC отвечает 403 хранилища). Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и
+// «не достучались» — разные вещи. source — 'json' | 'idx' | 'full'.
+// Первым спрашивается .json: .idx SEC больше не выкладывает, и его сбой не должен скрывать живой .json; .idx — для дней до 07.12.2026
+// (перечитывание окна) и на случай, если SEC его вернёт.
+export async function fetchDayIndex(iso, { retries = 4, fullFallback = false } = {}) {
+  const urls = dayIndexUrls(iso);
+  const j = await politeFetch(urls.json, { as: 'text', retries });
+  if (j.body) return { status: j.status, source: 'json', ...parseDayIndexJson(j.body) };
+  const { status, body } = await politeFetch(urls.idx, { as: 'text', retries });
   // fpi — строки того же индекса с отчётами иностранных частных эмитентов (20-F, 40-F, 6-K): справочник lib/fpi.mjs
-  return { status, entries: parseFormIdx(body), fpi: parseFpiIdx(body) };
+  if (body) return { status, source: 'idx', entries: parseFormIdx(body), fpi: parseFpiIdx(body) };
+  if (!fullFallback) return { status, entries: null };
+  const text = await fullIndexOf(iso, retries);
+  const day = text ? parseFullIndexDay(text, iso) : null;
+  if (day) return { status: 200, source: 'full', entries: day.entries, fpi: day.fpi };
+  return { status, entries: null };
 }
 
 // ---- Парсер XML Form 4 ----

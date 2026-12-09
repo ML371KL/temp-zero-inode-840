@@ -3262,6 +3262,379 @@ rmSync(NTMP, { recursive: true, force: true });
   }
 }
 
+// ==================== НОВЫЙ ДНЕВНОЙ ИНДЕКС SEC: index.ГГГГММДД.json (с 07.12.2026) ====================
+// С 07.12.2026 SEC не выкладывает form.ГГГГММДД.idx — только index.ГГГГММДД.json. Без чтения JSON сборка видела «индекс не вышел», а прогон
+// с датой следующих суток помечал будний день праздником SEC: формы дня терялись, контур B молчал (справочник «не годен»).
+{
+  const { parseDayIndexJson, dayIndexUrls, fetchDayIndex, fullIndexLastDay, parseFullIndexDay, uniqueFilings: uniqJ, PARSER_REV } = await import('./lib/edgar.mjs');
+  const { gzipSync: gzipJ } = await import('node:zlib');
+  const { parseFpiIdx } = await import('./lib/fpi.mjs');
+  const jrow = (form, cik, day, path) => ({ cik: String(cik), companyName: `CO ${cik}`, formType: form, dateFiled: day.replace(/-/g, ''), fileName: path,
+    url: `http://www.sec.gov/Archives/${path.replace(/\.txt$/, '-index.htm')}` });
+  const idxText = rows => ['Form Type   Company Name   CIK   Date Filed   File Name', '-'.repeat(80),
+    ...rows.map(r => `${r.formType.padEnd(17)}${r.companyName.padEnd(62)}${String(r.cik).padEnd(12)}${r.dateFiled}    ${r.fileName}`)].join('\n');
+  // Квартальный full-index — как у SEC: шапка с «Last Data Received», даты с дефисами, хвостовые пробелы
+  const fullText = (rows, last = 'December 8, 2026') => ['Description:           Master Index of EDGAR Dissemination Feed by Form Type',
+    ...(last ? [`Last Data Received:    ${last}`] : []), 'Comments:              webmaster@sec.gov', '', '', 'Form Type   Company Name   CIK   Date Filed  File Name', '-'.repeat(120),
+    ...rows.map(r => `${r.formType.padEnd(17)}${r.companyName.padEnd(62)}${String(r.cik).padEnd(12)}${r.dateFiled.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')}  ${r.fileName}    `)].join('\n');
+
+  ok('индекс JSON: формы 4 и отчёты иностранных эмитентов — те же, что form.idx с теми же строками', () => {
+    const rows = [jrow('4', 1269019, '2026-12-08', 'edgar/data/1269019/0000000009-26-000001.txt'), jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt'),
+      jrow('4/A', 555001, '2026-12-07', 'edgar/data/555001/0000000009-26-000002.txt'), jrow('6-K', 808439, '2026-12-08', 'edgar/data/808439/0001178913-26-005594.txt'),
+      jrow('20-F/A', 808440, '2026-12-04', 'edgar/data/808440/0001178913-26-005595.txt'), jrow('8-K', 2488, '2026-12-08', 'edgar/data/2488/0000002488-26-000223.txt'),
+      jrow('4', 'abc', '2026-12-08', 'edgar/data/1/0000000009-26-000003.txt'), jrow('4', 777, '2026-12-08', 'edgar/data/777/0000000009-26-000004-index.htm'),
+      jrow('144', 1800, '2026-12-08', 'edgar/data/1800/0001620564-26-000010.txt')];
+    const r = parseDayIndexJson(JSON.stringify(rows));
+    assert.deepEqual(r.entries.map(e => [e.form, e.cik, e.acc]), [['4', 1269019, '0000000009-26-000001'], ['4', 555000, '0000000009-26-000001'], ['4/A', 555001, '0000000009-26-000002']]);
+    assert.deepEqual(r.fpi, [{ cik: 808439, date: '2026-12-08' }, { cik: 808440, date: '2026-12-04' }]);
+    assert.equal(r.bad, 1, 'строка с CIK не числом — пропущена со счётчиком');
+    const t = idxText(rows);
+    assert.deepEqual(r.entries, parseFormIdx(t), 'строки формы 4 — как из form.idx');
+    assert.deepEqual(r.fpi, parseFpiIdx(t), 'отчёты иностранных эмитентов — как из form.idx');
+  });
+
+  ok('индекс JSON: не JSON или не массив — исключение; редкие битые строки пропускаются со счётчиком; без форм 4 — пустой список', () => {
+    assert.throws(() => parseDayIndexJson('<html>busy</html>'), /не разобран/);
+    assert.throws(() => parseDayIndexJson('{"directory":{"item":[]}}'), /не массив/);
+    const other = [1, 2, 3, 4].map(i => jrow('8-K', 2480 + i, '2026-12-08', `edgar/data/${2480 + i}/0000002488-26-00022${i}.txt`));
+    const r = parseDayIndexJson(JSON.stringify([{ cik: '1', fileName: 'edgar/data/1/a.txt' }, null, { cik: '2', formType: null, fileName: 'x' },
+      jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt'), ...other]));
+    assert.equal(r.bad, 3, 'строки без formType/fileName и null — пропущены, не роняют день');
+    assert.deepEqual(r.entries.map(e => e.acc), ['0000000009-26-000001']);
+    assert.deepEqual(parseDayIndexJson(JSON.stringify([jrow('8-K', 1, '2026-12-08', 'edgar/data/1/0000000001-26-000001.txt')])).entries, []);
+    assert.deepEqual(parseDayIndexJson('[]'), { entries: [], fpi: [], bad: 0 });
+  });
+
+  ok('индекс JSON: SEC сменила вид файла (поле переименовано) — исключение, а не тихий пустой день', () => {
+    const rows = [jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt'), jrow('4', 555001, '2026-12-08', 'edgar/data/555001/0000000009-26-000002.txt'),
+      jrow('8-K', 2488, '2026-12-08', 'edgar/data/2488/0000002488-26-000223.txt')];
+    const renamed = rows.map(({ formType, ...x }) => ({ ...x, form_type: formType }));
+    assert.throws(() => parseDayIndexJson(JSON.stringify(renamed)), /сменила вид файла/, 'все строки без formType');
+    const half = [...rows, ...renamed.slice(0, 2), { cik: '7', formType: '4' }];
+    assert.throws(() => parseDayIndexJson(JSON.stringify(half)), /строк не того вида 3 из 6.*сменила вид/, 'битых строк половина и больше — тоже');
+    const fewBad = [...rows, { cik: 'x', formType: '4', fileName: 'edgar/data/1/0000000009-26-000009.txt' }];
+    assert.equal(parseDayIndexJson(JSON.stringify(fewBad)).bad, 1, 'одна битая строка из четырёх — не смена вида');
+  });
+
+  ok('индекс: адреса .idx и .json дня', () => {
+    const u = dayIndexUrls('2026-12-08');
+    assert.match(u.idx, /\/Archives\/edgar\/daily-index\/2026\/QTR4\/form\.20261208\.idx$/);
+    assert.match(u.json, /\/Archives\/edgar\/daily-index\/2026\/QTR4\/index\.20261208\.json$/);
+    assert.match(dayIndexUrls('2027-01-04').json, /\/2027\/QTR1\/index\.20270104\.json$/);
+  });
+
+  ok('квартальный индекс: день по «Date Filed», шапка «Last Data Received» — те же строки, что дал бы дневной индекс', () => {
+    const d7 = [jrow('4', 1269019, '2026-12-07', 'edgar/data/1269019/0000000009-26-000001.txt'), jrow('4', 555000, '2026-12-07', 'edgar/data/555000/0000000009-26-000001.txt'),
+      jrow('4/A', 555001, '2026-12-07', 'edgar/data/555001/0000000009-26-000002.txt'), jrow('6-K', 808439, '2026-12-07', 'edgar/data/808439/0001178913-26-005594.txt')];
+    const other = [jrow('4', 555002, '2026-12-08', 'edgar/data/555002/0000000009-26-000003.txt'), jrow('4', 555003, '2026-12-04', 'edgar/data/555003/0000000009-26-000004.txt'),
+      jrow('8-K', 2488, '2026-12-07', 'edgar/data/2488/0000002488-26-000223.txt')];
+    const t = fullText([...other.slice(0, 1), ...d7, ...other.slice(1)]);
+    assert.equal(fullIndexLastDay(t), '2026-12-08');
+    const r = parseFullIndexDay(t, '2026-12-07');
+    assert.deepEqual(r.entries, parseFormIdx(idxText(d7)), 'строки формы 4 дня — как из дневного form.idx');
+    assert.deepEqual(r.fpi, [{ cik: 808439, date: '2026-12-07' }]);
+    assert.equal(parseFullIndexDay(t, '2026-12-09'), null, 'день позже «Last Data Received» — индекса ещё нет');
+    assert.equal(parseFullIndexDay(t, '2026-12-05'), null, 'выходной без строк — индекса нет');
+    const noHead = fullText([...d7, other[0]], null);
+    assert.equal(parseFullIndexDay(noHead, '2026-12-07').entries.length, 3, 'без шапки — по строкам');
+    assert.equal(parseFullIndexDay(noHead, '2026-12-08'), null, 'без шапки последний день файла не берётся: он может быть неполным');
+    assert.equal(fullIndexLastDay('Last Data Received:    Dec 8, 2026'), '2026-12-08', 'сокращённый месяц');
+    assert.equal(fullIndexLastDay('Last Data Received:    Sept. 30, 2026'), '2026-09-30');
+  });
+
+  // ---------- сквозной прогон live.mjs и проба индекса ночной сборки против подставного EDGAR ----------
+  const CT = join(ROOT, '.selftest-dayjson');
+  rmSync(CT, { recursive: true, force: true });
+  const accJ = n => `0000000008-26-${String(n).padStart(6, '0')}`;
+  const pathJ = (cik, acc) => `edgar/data/${cik}/${acc}.txt`;
+  const f4 = (acc, sym) => `<SEC-DOCUMENT>${acc}.txt\n<ACCEPTANCE-DATETIME>20261207171500\n<XML>\n<ownershipDocument><documentType>4</documentType>` +
+    `<issuer><issuerCik>555000</issuerCik><issuerTradingSymbol>${sym}</issuerTradingSymbol></issuer><aff10b5One>0</aff10b5One>` +
+    `<reportingOwner><reportingOwnerId><rptOwnerCik>777</rptOwnerCik><rptOwnerName>Doe John</rptOwnerName></reportingOwnerId>` +
+    `<reportingOwnerRelationship><isOfficer>1</isOfficer><officerTitle>CFO</officerTitle></reportingOwnerRelationship></reportingOwner>` +
+    `<nonDerivativeTable><nonDerivativeTransaction><securityTitle><value>Common Stock</value></securityTitle>` +
+    `<transactionDate><value>2026-12-04</value></transactionDate><transactionCoding><transactionCode>P</transactionCode><equitySwapInvolved>0</equitySwapInvolved></transactionCoding>` +
+    `<transactionAmounts><transactionShares><value>1000</value></transactionShares><transactionPricePerShare><value>20</value></transactionPricePerShare>` +
+    `<transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode></transactionAmounts>` +
+    `<postTransactionAmounts><sharesOwnedFollowingTransaction><value>10000</value></sharesOwnedFollowingTransaction></postTransactionAmounts>` +
+    `<ownershipNature><directOrIndirectOwnership><value>D</value></directOrIndirectOwnership></ownershipNature></nonDerivativeTransaction></nonDerivativeTable>` +
+    `</ownershipDocument>\n</XML>\n</SEC-DOCUMENT>`;
+  const S3_MISS = '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>';
+  const A = accJ(1), B = accJ(2), C = accJ(3), E = accJ(4);
+  const files = { [pathJ(555000, A)]: f4(A, 'AAA'), [pathJ(1269019, A)]: f4(A, 'AAA'), [pathJ(555000, B)]: f4(B, 'BBB'), [pathJ(555000, C)]: f4(C, 'CCC'), [pathJ(555000, E)]: f4(E, 'EEE') };
+  // 04.12 — старый вид (.idx); 07.12 и 08.12 — только JSON; 26.11 — настоящий праздник (нет ни того, ни другого); 09.12 — ещё не вышел
+  const idxDays = { '2026-12-04': idxText([jrow('4', 555000, '2026-12-04', pathJ(555000, E))]) };
+  const jsonDays = {
+    '2026-12-07': JSON.stringify([jrow('4', 1269019, '2026-12-07', pathJ(1269019, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, B)),
+      jrow('6-K', 808439, '2026-12-07', 'edgar/data/808439/0001178913-26-005594.txt')]),
+    '2026-12-08': JSON.stringify([jrow('4', 555000, '2026-12-08', pathJ(555000, C))]),
+  };
+  const hitsJ = [];
+  const fullIdx = {};   // 'ГГГГQn' -> { text, enc } — квартальный full-index (enc: транспорт отдаёт с Content-Encoding gzip)
+  const server = createServer((req, res) => {
+    const url = decodeURIComponent(req.url);
+    hitsJ.push(`${req.method} ${url}`);
+    const fm = /full-index\/(\d{4})\/QTR(\d)\/form\.gz$/.exec(url);
+    if (fm) {
+      const f = fullIdx[`${fm[1]}Q${fm[2]}`];
+      if (!f) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
+      if (f.status) { res.writeHead(f.status); res.end('busy'); return; }
+      res.writeHead(200, { 'content-type': 'application/x-gzip', ...(f.enc ? { 'content-encoding': 'gzip' } : {}) }); res.end(gzipJ(f.text)); return;
+    }
+    const m = /daily-index\/\d{4}\/QTR\d\/(form|index)\.(\d{4})(\d{2})(\d{2})\.(idx|json)$/.exec(url);
+    if (m) {
+      const day = `${m[2]}-${m[3]}-${m[4]}`;
+      const v = m[1] === 'form' && m[5] === 'idx' ? idxDays[day] : m[1] === 'index' && m[5] === 'json' ? jsonDays[day] : undefined;
+      if (v === undefined) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
+      if (v === '500') { res.writeHead(500); res.end('busy'); return; }
+      res.writeHead(200, { 'content-type': m[5] === 'json' ? 'application/octet-stream' : 'text/plain' }); res.end(v); return;
+    }
+    const f = files[url.replace(/^\/Archives\//, '')];
+    if (!f) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/plain' }); res.end(f);
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const runLiveJ = (todayIso, extra = []) => new Promise(resolve => execFile(process.execPath,
+    [join(ROOT, 'scripts', 'live.mjs'), '--data', CT, '--today', todayIso, '--retries', '1', '--time-budget-min', '5', '--reread-budget-min', '1', ...extra],
+    { encoding: 'utf8', env: { ...process.env, EDGAR_BASE: base, POLITE_BACKOFF_MS: '5' } },
+    (err, stdout, stderr) => resolve({ code: err ? (err.code ?? 1) : 0, out: stdout + stderr })));
+  const stJ = () => JSON.parse(readFileSync(join(CT, 'state', 'live.json'), 'utf8'));
+  const rowsJ = () => readJsonGz(join(CT, 'trades', 'live.json.gz')).trades;
+  const startState = extra => {
+    rmSync(CT, { recursive: true, force: true });
+    mkdirSync(join(CT, 'state'), { recursive: true });
+    writeJson(join(CT, 'state', 'live.json'), { schema: SHARD_VERSION, from: '2026-10-01', parserRev: PARSER_REV, ...extra });
+    writeJsonGz(join(CT, 'trades', 'live.json.gz'), { v: SHARD_VERSION, amend: [], trades: [] });
+  };
+  try {
+    await okAsync('индекс JSON: прогон 09.12 03:25 UTC — 07.12 и 08.12 собраны по JSON, а не «праздник SEC»', async () => {
+      startState({ lastDay: '2026-12-06' });
+      const r = await runLiveJ('2026-12-09');
+      assert.equal(r.code, 0, r.out);
+      const s = stJ();
+      assert.equal(s.coverage['2026-12-07'].status, 'complete', JSON.stringify(s.coverage));
+      assert.equal(s.coverage['2026-12-07'].indexed, 2, 'подачи по номерам, не по строкам индекса');
+      assert.equal(s.coverage['2026-12-08'].status, 'complete');
+      assert.equal(s.coverage['2026-12-09'].status, 'not-published');
+      assert.equal(s.lastDay, '2026-12-08', 'формы разобраны по вчерашний день — справочник контура B годен');
+      assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB', 'CCC']);
+      assert.match(r.out, /строк индекса JSON/);
+      const fpiRef = JSON.parse(readFileSync(join(CT, 'reference', 'fpi-forms.json'), 'utf8'));
+      assert.equal(fpiRef.ciks['808439'], '2026-12-07', 'отчёт 6-K из индекса JSON попал в справочник');
+    });
+
+    await okAsync('индекс JSON: будний день, ложно помеченный «праздником SEC», перечитывается с него', async () => {
+      // так оставила данные сборка до правки: 07.12 — праздник, lastDay ушёл на 07.12, формы 07.12 потеряны
+      startState({ lastDay: '2026-12-07', coverage: { '2026-11-26': { status: 'holiday', at: '2026-11-27T03:30:00Z' }, '2026-12-07': { status: 'holiday', at: '2026-12-09T03:30:00Z' } } });
+      const r = await runLiveJ('2026-12-09');
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а в индексе есть формы 4 \(json/);
+      assert.ok(r.out.indexOf('2026-12-08: 1 подач') >= 0 && r.out.indexOf('2026-12-08: 1 подач') < r.out.indexOf('2026-12-07: был помечен'),
+        'сначала новый день (его бюджет — первым), потом перечитка');
+      const s = stJ();
+      assert.equal(s.coverage['2026-12-07'].status, 'complete', JSON.stringify(s.coverage));
+      assert.equal(s.coverage['2026-12-08'].status, 'complete');
+      assert.equal(s.coverage['2026-11-26'].status, 'holiday', 'настоящий праздник остаётся праздником');
+      assert.equal(s.lastDay, '2026-12-08');
+      assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB', 'CCC']);
+    });
+
+    await okAsync('индекс JSON: настоящий праздник не перезапускает проход и перечиткой не спрашивается', async () => {
+      const n0 = hitsJ.length;
+      const r = await runLiveJ('2026-12-09');
+      assert.equal(r.code, 0, r.out);
+      assert.doesNotMatch(r.out, /был помечен праздником/);
+      const s = stJ();
+      assert.equal(s.lastDay, '2026-12-08', 'проход не откатился');
+      const probes = hitsJ.slice(n0).filter(h => /20261126/.test(h));
+      assert.equal(probes.length, 0, `праздник SEC по календарю (26.11) перечиткой не спрашивается — ${probes.join(', ')}`);
+      assert.equal(hitsJ.slice(n0).filter(h => /\.txt$/.test(h)).length, 0, 'пройденные дни заново не качаются');
+    });
+
+    await okAsync('индекс JSON: перечитка ложного праздника не откатывает lastDay и не качает заново уже собранные дни', async () => {
+      // 08.12 уже собран (например, по .idx или прошлым прогоном), 07.12 помечен праздником
+      startState({ lastDay: '2026-12-08', coverage: { '2026-12-07': { status: 'holiday', at: '2026-12-09T03:30:00Z' }, '2026-12-08': { status: 'complete', indexed: 1, collected: 1, at: '2026-12-09T03:40:00Z' } } });
+      const n0 = hitsJ.length;
+      const r = await runLiveJ('2026-12-09');
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а в индексе есть формы 4 \(json/);
+      const s = stJ();
+      assert.equal(s.lastDay, '2026-12-08', 'lastDay не откатился');
+      assert.equal(s.coverage['2026-12-07'].status, 'complete');
+      assert.equal(s.coverage['2026-12-08'].collected, 1, 'покрытие собранного дня не тронуто');
+      const got = hitsJ.slice(n0).filter(h => /\.txt$/.test(h));
+      assert.ok(!got.some(h => h.includes(C)), `подача 08.12 заново не качалась: ${got.join(', ')}`);
+      assert.equal(got.filter(h => h.includes(A)).length, 1, 'подача под двумя CIK — один раз');
+      assert.equal(hitsJ.slice(n0).filter(h => /20261207\.json$/.test(h)).length, 1, 'индекс 07.12 скачан один раз');
+      assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB']);
+    });
+
+    await okAsync('индекс JSON без единой формы 4: у свежего дня — не пройден, у старого — пройден с пометкой', async () => {
+      jsonDays['2026-12-09'] = JSON.stringify([jrow('8-K', 2488, '2026-12-09', 'edgar/data/2488/0000002488-26-000224.txt')]);
+      try {
+        startState({ lastDay: '2026-12-08' });
+        const r1 = await runLiveJ('2026-12-10');
+        assert.equal(r1.code, 0, r1.out);
+        let s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'not-published', JSON.stringify(s.coverage['2026-12-09']));
+        assert.match(s.coverage['2026-12-09'].error, /без единой формы 4/);
+        assert.equal(s.lastDay, '2026-12-08', 'свежий день не пройден — следующий прогон спросит снова');
+        const r2 = await runLiveJ('2026-12-11');
+        assert.equal(r2.code, 0, r2.out);
+        s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'complete');
+        assert.equal(s.coverage['2026-12-09'].indexed, 0);
+        assert.match(s.coverage['2026-12-09'].error, /без единой формы 4/, 'пометка видна в покрытии');
+        assert.equal(s.lastDay, '2026-12-09', 'старый день не держит конвейер');
+        assert.doesNotMatch(r2.out, /2026-12-09: был закрыт пустым/, 'день, пройденный в этом прогоне, перечиткой не спрашивается');
+        // SEC довыложила формы дня — день, закрытый пустым, перечитывается следующим прогоном
+        jsonDays['2026-12-09'] = JSON.stringify([jrow('4', 555000, '2026-12-09', pathJ(555000, E))]);
+        const r3 = await runLiveJ('2026-12-11');
+        assert.equal(r3.code, 0, r3.out);
+        assert.match(r3.out, /2026-12-09: был закрыт пустым, а в индексе есть формы 4 \(json/);
+        s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'complete');
+        assert.equal(s.coverage['2026-12-09'].indexed, 1);
+        assert.equal(s.coverage['2026-12-09'].error, undefined, 'пометка снята');
+        assert.equal(s.lastDay, '2026-12-09');
+      } finally { delete jsonDays['2026-12-09']; }
+    });
+
+    await okAsync('индекс JSON другого вида (SEC переименовала поле): день не пройден с ошибкой в покрытии, после возврата вида — собран', async () => {
+      const good = [jrow('4', 555000, '2026-12-09', pathJ(555000, E))];
+      jsonDays['2026-12-09'] = JSON.stringify(good.map(({ formType, ...x }) => ({ ...x, form_type: formType })));
+      try {
+        startState({ lastDay: '2026-12-08' });
+        const r1 = await runLiveJ('2026-12-11');
+        assert.equal(r1.code, 0, r1.out);
+        let s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'partial', JSON.stringify(s.coverage['2026-12-09']));
+        assert.match(s.coverage['2026-12-09'].error, /сменила вид файла/);
+        assert.equal(s.lastDay, '2026-12-08', 'день не закрыт пустым — сборка стоит с ошибкой');
+        jsonDays['2026-12-09'] = JSON.stringify(good);
+        const r2 = await runLiveJ('2026-12-11');
+        assert.equal(r2.code, 0, r2.out);
+        s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'complete');
+        assert.equal(s.lastDay, '2026-12-09');
+      } finally { delete jsonDays['2026-12-09']; }
+    });
+
+    await okAsync('индекс: .json — первым; сбой .idx его не скрывает; HTML с кодом 200 вместо JSON — «не скачался»; оба файла — берётся .json', async () => {
+      const prev = { base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      idxDays['2026-12-02'] = '500';
+      jsonDays['2026-12-02'] = JSON.stringify([jrow('4', 555000, '2026-12-02', pathJ(555000, E))]);
+      jsonDays['2026-12-03'] = '<html><body>Service Unavailable</body></html>';
+      jsonDays['2026-12-04'] = JSON.stringify([jrow('4', 555000, '2026-12-04', pathJ(555000, E)), jrow('4', 555000, '2026-12-04', pathJ(555000, B))]);
+      try {
+        const r2 = await fetchDayIndex('2026-12-02', { retries: 0 });
+        assert.equal(r2.source, 'json'); assert.equal(r2.entries.length, 1);
+        await assert.rejects(fetchDayIndex('2026-12-03', { retries: 0 }), /не разобран/);
+        const r4 = await fetchDayIndex('2026-12-04', { retries: 0 });
+        assert.equal(r4.source, 'json', 'оба файла — берётся .json'); assert.equal(r4.entries.length, 2);
+        const mb = await import('./vps/morning-build.mjs');
+        assert.equal(await mb.indexAvailable('2026-12-02'), true, '.idx отвечает 500, а .json есть — индекс есть');
+      } finally {
+        delete idxDays['2026-12-02']; delete jsonDays['2026-12-02']; delete jsonDays['2026-12-03']; delete jsonDays['2026-12-04'];
+        for (const [k, v] of [['EDGAR_BASE', prev.base], ['POLITE_BACKOFF_MS', prev.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('запасной квартальный индекс: дневных файлов нет — 07.12 и 08.12 собраны по квартальному, файл качается один раз за прогон', async () => {
+      const keep = { j7: jsonDays['2026-12-07'], j8: jsonDays['2026-12-08'] };
+      delete jsonDays['2026-12-07']; delete jsonDays['2026-12-08'];
+      fullIdx['2026Q4'] = { text: fullText([jrow('4', 1269019, '2026-12-07', pathJ(1269019, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, A)),
+        jrow('4', 555000, '2026-12-07', pathJ(555000, B)), jrow('6-K', 808439, '2026-12-07', 'edgar/data/808439/0001178913-26-005594.txt'),
+        jrow('4', 555000, '2026-12-08', pathJ(555000, C))]) };
+      try {
+        startState({ lastDay: '2026-12-06' });
+        const r0 = await runLiveJ('2026-12-09');   // без флага (ночная сборка на сервере) квартальный индекс не спрашивается — как до правки
+        assert.equal(r0.code, 0, r0.out);
+        assert.equal(stJ().coverage['2026-12-07'].status, 'holiday', 'без флага 07.12 — «праздник», как в ветке data после 08.12');
+        assert.equal(hitsJ.filter(h => /full-index/.test(h)).length, 0, 'без флага квартальный файл не качается');
+        const n0 = hitsJ.length;
+        const r = await runLiveJ('2026-12-09', ['--full-index-fallback']);   // тот же state: 08.12 — основным проходом, 07.12 — перечиткой
+        assert.equal(r.code, 0, r.out);
+        assert.match(r.out, /2026-12-07: был помечен праздником SEC, а в индексе есть формы 4 \(full/);
+        const s = stJ();
+        assert.equal(s.coverage['2026-12-07'].status, 'complete', JSON.stringify(s.coverage));
+        assert.equal(s.coverage['2026-12-07'].src, 'full');
+        assert.equal(s.coverage['2026-12-07'].indexed, 2);
+        assert.equal(s.coverage['2026-12-08'].status, 'complete');
+        assert.equal(s.coverage['2026-12-09'].status, 'not-published', 'дня позже «Last Data Received» нет — ждём');
+        assert.equal(s.lastDay, '2026-12-08');
+        assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB', 'CCC']);
+        assert.match(r.out, /строк индекса квартального/);
+        assert.equal(hitsJ.slice(n0).filter(h => /full-index\/2026\/QTR4\/form\.gz$/.test(h)).length, 1, 'квартальный файл — один раз за прогон');
+        const fpiRef = JSON.parse(readFileSync(join(CT, 'reference', 'fpi-forms.json'), 'utf8'));
+        assert.equal(fpiRef.ciks['808439'], '2026-12-07', '6-K из квартального индекса — в справочнике');
+      } finally { jsonDays['2026-12-07'] = keep.j7; jsonDays['2026-12-08'] = keep.j8; delete fullIdx['2026Q4']; }
+    });
+
+    await okAsync('запасной квартальный индекс отдан с Content-Encoding gzip (транспорт распаковал сам) — читается так же', async () => {
+      const keep = { j7: jsonDays['2026-12-07'], base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      delete jsonDays['2026-12-07'];
+      fullIdx['2026Q4'] = { enc: true, text: fullText([jrow('4', 555000, '2026-12-07', pathJ(555000, A)), jrow('4', 555000, '2026-12-07', pathJ(555000, B))]) };
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      try {
+        assert.equal((await fetchDayIndex('2026-12-07', { retries: 0 })).entries, null, 'без fullFallback квартальный не спрашивается');
+        const r = await fetchDayIndex('2026-12-07', { retries: 0, fullFallback: true });
+        assert.equal(r.source, 'full');
+        assert.equal(uniqJ(r.entries).length, 2);
+      } finally {
+        jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4'];
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('запасной квартальный индекс: на празднике SEC не спрашивается — его сбой (500) проход не останавливает', async () => {
+      jsonDays['2026-11-27'] = JSON.stringify([jrow('4', 555000, '2026-11-27', pathJ(555000, E))]);
+      fullIdx['2026Q4'] = { status: 500 };
+      try {
+        startState({ lastDay: '2026-11-25' });
+        const n0 = hitsJ.length;
+        const r = await runLiveJ('2026-11-30', ['--full-index-fallback']);
+        assert.equal(r.code, 0, r.out);
+        const s = stJ();
+        assert.equal(s.coverage['2026-11-26'].status, 'holiday', JSON.stringify(s.coverage));
+        assert.equal(s.coverage['2026-11-27'].status, 'complete');
+        assert.equal(s.lastDay, '2026-11-29', 'проход прошёл праздник и пятницу');
+        assert.equal(hitsJ.slice(n0).filter(h => /full-index/.test(h)).length, 0, 'квартальный файл ради праздника и сегодняшнего дня не качался');
+      } finally { delete jsonDays['2026-11-27']; delete fullIdx['2026Q4']; }
+    });
+
+    await okAsync('запасной квартальный индекс: неудача загрузки запоминается до конца процесса — второй день не ждёт тот же таймаут', async () => {
+      const keep = { base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      fullIdx['2027Q1'] = { status: 500 };
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      try {
+        const n0 = hitsJ.length;
+        await assert.rejects(fetchDayIndex('2027-01-05', { retries: 0, fullFallback: true }), /HTTP 500/);
+        await assert.rejects(fetchDayIndex('2027-01-06', { retries: 0, fullFallback: true }), /HTTP 500/);
+        assert.equal(hitsJ.slice(n0).filter(h => /full-index\/2027\/QTR1\/form\.gz$/.test(h)).length, 1, 'квартальный файл запрошен один раз');
+      } finally {
+        delete fullIdx['2027Q1'];
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('ночная сборка: индекс есть, если есть .idx или .json; нет обоих — false', async () => {
+      const mb = await import('./vps/morning-build.mjs');
+      const prev = process.env.EDGAR_BASE;
+      process.env.EDGAR_BASE = base;
+      try {
+        assert.equal(await mb.indexAvailable('2026-12-04'), true, 'старый вид');
+        assert.equal(await mb.indexAvailable('2026-12-08'), true, 'только JSON');
+        assert.equal(await mb.indexAvailable('2026-12-09'), false, 'не вышел');
+      } finally { if (prev === undefined) delete process.env.EDGAR_BASE; else process.env.EDGAR_BASE = prev; }
+    });
+  } finally {
+    await new Promise(r => server.close(r));
+    rmSync(CT, { recursive: true, force: true });
+  }
+}
+
 // ==================== ГЕЙТЫ И ВСЕЛЕННАЯ: сноски к остатку, TXSE, склейка форм, поправки, поздние формы (PR fix-collect-2) ====================
 // Ревизия данных 04.11.2026 (П2, П3, П8, П16).
 {

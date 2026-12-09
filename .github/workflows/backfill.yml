@@ -54,7 +54,7 @@ jobs:
 
       # --fpi-fill — начальное наполнение справочника отчётов иностранных эмитентов, если его ещё нет (как в daily.yml)
       - name: Живой хвост (после последнего датасета)
-        run: node scripts/live.mjs --time-budget-min 110 --fpi-fill
+        run: node scripts/live.mjs --time-budget-min 110 --fpi-fill --full-index-fallback
 
       - name: Цены (бэкфил без кэша)
         run: node scripts/prices.mjs --mode backfill --time-budget-min 150
