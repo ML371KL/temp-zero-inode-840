@@ -175,6 +175,17 @@ export function liveVerdict(live, day, code, lastChance = false, nowMs = Date.no
   }
   return { ok: true, partial: cov?.status === 'partial' };
 }
+// Шаг форм по квартальному файлу не удался — почему (ревью #36, п. 2). 'absent' — дня в файле нет (live.mjs записал «не опубликован»
+// без ошибки загрузки или «праздник») или live.mjs до дня не дошёл: версию файла больше не качаем. 'retry' — файл не скачался (в
+// coverage текст ошибки): та же версия ещё раз. 'collected' — день из файла разобран, формы добираются (partial): индекс и квартальный
+// путь остаются, следующая попытка добирает отложенные формы; до правки любой неуспех считался «дня в файле нет», и недобор не
+// добирался до последней попытки.
+export function fullDayVerdict(live, day) {
+  const cov = live?.coverage?.[day];
+  if (cov?.status === 'holiday' || (cov?.status === 'not-published' && !cov.error)) return 'absent';
+  if (live?.lastDay >= day) return 'collected';
+  return cov?.error ? 'retry' : 'absent';
+}
 // Когда сборка перестаёт ждать подачу с ответом «нет файла» и идёт дальше с неполным покрытием: SEC ответила так не меньше
 // NO_FILE_TRIES проходов подряд (nf в state.pending; сбой сети счёт обнуляет), таких подач не больше NO_FILE_MAX и с первого прохода
 // индекса (coverage.at) прошло не меньше NO_FILE_WAIT_MIN минут. Иначе — ждём до последней попытки, как любой другой недобор.
@@ -347,10 +358,15 @@ export async function attempt(opts, day, ctx) {
       try { const n = feedFillPending(opts, day, { lastChance: ctx.lastChance }); if (n) log(`из журнала ленты взято ${n} подач индекса, которые не удалось скачать`); }
       catch (e) { log('журнал ленты: добор не удался (не критично):', e.message); }
     }
-    const v = liveVerdict(readJson(join(opts.data, 'state', 'live.json'), {}), day, code, ctx.lastChance);
+    const liveState = readJson(join(opts.data, 'state', 'live.json'), {});
+    const v = liveVerdict(liveState, day, code, ctx.lastChance);
     if (!v.ok && ctx.full) {
-      // по квартальному файлу день не собрался (в нём его ещё нет): эту версию файла больше не качаем, ждём следующую или дневные файлы
-      ctx.fullTried = ctx.fullLm; ctx.full = false; st.index = false;
+      const fv = fullDayVerdict(liveState, day);
+      // дня в квартальном файле нет: эту версию файла больше не качаем, ждём следующую или дневные файлы
+      if (fv === 'absent') { ctx.fullTried = ctx.fullLm; ctx.full = false; st.index = false; }
+      // файл не скачался: та же версия — в следующей попытке, после новой пробы дневных файлов
+      else if (fv === 'retry') { ctx.full = false; st.index = false; }
+      // день в файле был, формы добираются (partial) — ctx.full и st.index остаются: следующая попытка добирает отложенные формы
     }
     if (v.ok) {
       if (v.noFile) log(`по ${v.noFile} подачам индекса SEC раз за разом отвечает «нет файла» (не меньше ${NO_FILE_TRIES} проходов и ${NO_FILE_WAIT_MIN} минут), в журнале ленты их нет — идём дальше с неполным покрытием`);

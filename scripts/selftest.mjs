@@ -3584,6 +3584,7 @@ rmSync(NTMP, { recursive: true, force: true });
       const f = fullIdx[`${fm[1]}Q${fm[2]}`];
       if (!f) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
       if (f.status) { res.writeHead(f.status); res.end('busy'); return; }
+      if (f.getStatus && req.method === 'GET') { res.writeHead(f.getStatus); res.end('busy'); return; }   // HEAD 200, файл не отдаётся
       res.writeHead(200, { 'content-type': 'application/x-gzip', ...(f.enc ? { 'content-encoding': 'gzip' } : {}), ...(f.lm ? { 'last-modified': f.lm } : {}) }); res.end(gzipJ(f.text)); return;
     }
     const m = /daily-index\/\d{4}\/QTR\d\/(form|index)\.(\d{4})(\d{2})(\d{2})\.(idx|json)$/.exec(url);
@@ -3596,6 +3597,7 @@ rmSync(NTMP, { recursive: true, force: true });
     }
     const f = files[url.replace(/^\/Archives\//, '')];
     if (!f) { res.writeHead(404); res.end(); return; }
+    if (f === '500') { res.writeHead(500); res.end('busy'); return; }   // подача не отдаётся (сбой SEC) — уходит в добор
     res.writeHead(200, { 'content-type': 'text/plain' }); res.end(f);
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -3902,6 +3904,60 @@ rmSync(NTMP, { recursive: true, force: true });
         assert.equal(r.ok, false); assert.deepEqual(fullHits(n0), [], 'день ещё не дошёл до 22:10 ET — проб квартального нет');
       } finally {
         jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4']; rmSync(W, { recursive: true, force: true });
+        for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
+    });
+
+    await okAsync('ночная сборка (ревью #36, п. 2): по квартальному индексу день собран не полностью — версия не помечается пробованной, отложенные формы добирает следующая попытка; файл не скачался — та же версия ещё раз', async () => {
+      const mb = await import('./vps/morning-build.mjs');
+      // чистое правило: дня в файле нет — версию больше не качаем; не скачался — ещё раз; день разобран с недобором — добираем
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-04', coverage: { '2026-12-07': { status: 'not-published' } } }, '2026-12-07'), 'absent');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-07', coverage: { '2026-12-07': { status: 'holiday', error: 'индекса нет, а SEC по календарю работала' } } }, '2026-12-07'), 'absent');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-04', coverage: { '2026-12-07': { status: 'not-published', error: 'HTTP 500' } } }, '2026-12-07'), 'retry');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-07', coverage: { '2026-12-07': { status: 'partial', indexed: 2, collected: 1, pending: 1 } } }, '2026-12-07'), 'collected');
+      assert.equal(mb.fullDayVerdict({ lastDay: '2026-12-04', coverage: {} }, '2026-12-07'), 'absent', 'live.mjs до дня не дошёл');
+      const keep = { j7: jsonDays['2026-12-07'], base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      delete jsonDays['2026-12-07'];
+      const P9 = pathJ(555000, accJ(9));
+      const rows7 = [jrow('4', 555000, '2026-12-07', pathJ(555000, A)), jrow('4', 555000, '2026-12-07', P9)];
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      const W = join(TMP, '..', '.selftest-vps-full2');
+      rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x' });
+      const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
+      try {
+        // день 07.12 в квартальном файле есть, одна подача не отдаётся (500): день разобран с недобором (partial)
+        files[P9] = '500';
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 7, 2026'), lm: 'Tue, 08 Dec 2026 03:19:00 GMT' };
+        startState({ lastDay: '2026-12-04' });
+        let n0 = hitsJ.length, ctx = { stage: {}, lastChance: false };
+        let r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false); assert.match(r.why, /разобран не полностью/);
+        assert.deepEqual(fullHits(n0), ['HEAD', 'GET']);
+        assert.equal(stJ().coverage['2026-12-07'].status, 'partial');
+        assert.equal(ctx.fullTried, undefined, 'версия файла не помечена пробованной');
+        assert.equal(ctx.full, true, 'квартальный путь остаётся'); assert.equal(ctx.stage.index, true, 'индекс второй раз не пробуется');
+        // подача появилась: следующая попытка без новой пробы индекса добирает её
+        files[P9] = f4(accJ(9), 'NNN');
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(stJ().coverage['2026-12-07'].status, 'complete', JSON.stringify(stJ().coverage['2026-12-07']));
+        assert.ok(ctx.stage.live, 'шаг форм пройден');
+        assert.equal(fullHits(n0).filter(h => h === 'HEAD').length, 0, 'HEAD квартального файла второй раз не нужен');
+        // файл не скачался (HEAD 200, GET 500): версия не помечается, следующая попытка качает её снова
+        startState({ lastDay: '2026-12-04' });
+        fullIdx['2026Q4'] = { text: fullText(rows7, 'December 7, 2026'), lm: 'Tue, 08 Dec 2026 03:29:00 GMT', getStatus: 500 };
+        ctx = { stage: {}, lastChance: false };
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.equal(r.ok, false);
+        assert.equal(ctx.fullTried, undefined, 'сбой загрузки — не «дня в файле нет»'); assert.equal(ctx.full, false); assert.ok(!ctx.stage.index);
+        delete fullIdx['2026Q4'].getStatus;
+        n0 = hitsJ.length;
+        r = await mb.attempt(opts, '2026-12-07', ctx);
+        assert.deepEqual(fullHits(n0).slice(0, 2), ['HEAD', 'GET'], 'та же версия файла — снова в шаге форм');
+        assert.ok(ctx.stage.live, 'шаг форм пройден');
+      } finally {
+        jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4']; delete files[P9]; rmSync(W, { recursive: true, force: true });
         for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
       }
     });
