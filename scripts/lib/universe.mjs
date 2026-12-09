@@ -339,11 +339,12 @@ export function lowsTicker(row, T, ref) {
   if (listings && toks.some(x => listings.some(l => bare(l) === bare(x)))) return T;
   return row.t;
 }
-// Ключи слоя минимумов строки по порядку: lowsTicker и, если это тот же тикер в другом написании, — тикер формы (слой до 12.2026
-// хранил «BH.A» и «LGF.B» под написанием формы)
+// Ключи слоя минимумов строки по порядку: lowsTicker и, если форма пишет тот же тикер иначе, — поле формы как есть (слой до 12.2026
+// хранил «BH.A», «BRKB», «NYSE: SRG» под написанием формы)
 export function lowsKeys(row, T, ref) {
   const lt = lowsTicker(row, T, ref);
-  return lt !== row.t && row.t && bare(row.t) === bare(lt) ? [lt, row.t] : [lt];
+  const toks = formTokens(row.t);
+  return lt !== row.t && toks.length === 1 && bare(toks[0]) === bare(lt) ? [lt, row.t] : [lt];
 }
 
 // 'listed' — NYSE/Nasdaq/CBOE сейчас; 'otc' — исключаем; 'unknown' — площадка неизвестна.

@@ -792,6 +792,10 @@ ok('issuerCategory: у мёртвого эмитента площадка бер
     assert.equal(lowsTicker(row(1726173, 'BH.A', 'Class A common stock', 1823.63), 'BH-A', ref), 'BH-A');
     assert.deepEqual(lowsKeys(row(1726173, 'BH.A', 'Class A common stock', 1823.63), 'BH-A', ref), ['BH-A', 'BH.A'], 'слой до 12.2026 — под «BH.A»');
     assert.equal(lowsTicker(row(1067983, 'BRK/B', 'Class B Common Stock', 455.1), 'BRK-B', refB), 'BRK-B');
+    // запасной ключ — поле формы как есть, если в нём один тикер, тот же в другом написании («BRKB», «NYSE: BRK.B»)
+    assert.deepEqual(lowsKeys(row(1067983, 'BRKB', 'Class B Common Stock', 455.1), 'BRK-B', refB), ['BRK-B', 'BRKB']);
+    assert.deepEqual(lowsKeys(row(1067983, 'NYSE: BRK.B', 'Class B Common Stock', 455.1), 'BRK-B', refB), ['BRK-B', 'NYSE: BRK.B']);
+    assert.deepEqual(lowsKeys(row(1067983, 'BRK.A, BRK.B', 'Class B Common Stock', 455.1), 'BRK-B', refB), ['BRK-B'], 'два тикера в поле — запасного нет');
     // тот же тикер в том же написании — один ключ
     assert.deepEqual(lowsKeys(row(1726173, 'BH', 'Class B common stock', 364.23), 'BH', ref), ['BH']);
     // один листинг у эмитента — ключ прежний, по тикеру формы
