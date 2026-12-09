@@ -120,6 +120,9 @@ export async function indexProbe(day, tries = 1) {
 // сам (шапка «Last Data Received» не раньше дня). Версию файла (Last-Modified), с которой день не собрался, второй раз не качаем.
 // В будни с дневным индексом квартальный файл не запрашивается вовсе.
 export const FULL_FRESH_AT = '22:00';
+// Раньше этого часа по Нью-Йорку дня D квартальный файл не спрашиваем даже HEAD: SEC обновляет его ≈ 22:09 ET, а в обычный вечер дневной
+// индекс выходит в первые минуты после 22:03 — пробы до 22:10 были бы лишними запросами в будни
+export const FULL_CHECK_FROM = '22:10';
 export async function fullIndexFresh(day) {
   const [y, m] = day.split('-');
   try {
@@ -297,7 +300,7 @@ export async function attempt(opts, day, ctx) {
   if (!opts.noIndexCheck && !st.index) {
     // На последней попытке один таймаут ничего не решает: до трёх проб, прежде чем считать, что SEC не отвечает
     let av = await indexProbe(day, ctx.lastChance ? 3 : 1);
-    if (av === false && !isSecClosed(day)) {
+    if (av === false && !isSecClosed(day) && Date.now() >= nyToMs(`${day}T${FULL_CHECK_FROM}`)) {
       // дневных файлов нет (с 08.12.2026 SEC закрывала их на дни): квартальный индекс, если он уже обновлён за день и эту его версию ещё
       // не пробовали
       const fr = await fullIndexFresh(day);
