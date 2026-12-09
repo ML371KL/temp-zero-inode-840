@@ -3901,11 +3901,11 @@ rmSync(NTMP, { recursive: true, force: true });
         n0 = hitsJ.length;
         r = await mb.attempt(opts, '2026-11-26', { stage: {}, lastChance: false });
         assert.deepEqual(fullHits(n0), []);
-        // раньше 22:10 ET дня D квартальный не спрашивается даже HEAD: в обычный вечер дневной индекс выходит в первые минуты после 22:03
-        assert.equal(mb.FULL_CHECK_FROM, '22:10');
+        // раньше 22:30 ET дня D квартальный не спрашивается даже HEAD: дневной индекс обычно выходит после 22:03 (ревью #36, п. 6)
+        assert.equal(mb.FULL_CHECK_FROM, '22:30');
         n0 = hitsJ.length;
         r = await mb.attempt(opts, '2099-12-08', { stage: {}, lastChance: false });
-        assert.equal(r.ok, false); assert.deepEqual(fullHits(n0), [], 'день ещё не дошёл до 22:10 ET — проб квартального нет');
+        assert.equal(r.ok, false); assert.deepEqual(fullHits(n0), [], 'день ещё не дошёл до 22:30 ET — проб квартального нет');
       } finally {
         jsonDays['2026-12-07'] = keep.j7; delete fullIdx['2026Q4']; rmSync(W, { recursive: true, force: true });
         for (const [k, v] of [['EDGAR_BASE', keep.base], ['POLITE_BACKOFF_MS', keep.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
