@@ -252,6 +252,40 @@ export function classFetchTickers(row, ref, ranges = null) {
   return classCandidates(row, ref, ranges);
 }
 
+// Чьи тикеры сейчас: справочник SEC, основной тикер и все листинги эмитента (тикер → множество CIK)
+const ownersMemo = new WeakMap();
+function tickerOwners(ref) {
+  let m = ownersMemo.get(ref);
+  if (!m) {
+    m = new Map();
+    for (const [cik, v] of ref) {
+      for (const t of [v?.ticker, ...(Array.isArray(v?.all) ? v.all.map(x => x?.[0]) : [])]) {
+        if (!t) continue;
+        const b = bare(t);
+        (m.get(b) ?? m.set(b, new Set()).get(b)).add(Number(cik));
+      }
+    }
+    ownersMemo.set(ref, m);
+  }
+  return m;
+}
+// Тикер формы сейчас принадлежит другому эмитенту, и название бумаги строки этого не подтверждает (ревью #36, п. 3): SC II Acquisition
+// (CIK 2076739) в форме 01.12.2025 пишет «KCHV» — это Kochav Defense Acquisition (CIK 2053799), реестр символов подтверждает лишь, что
+// символ на дату сделки тот же инструмент, что сейчас, а не что он этого эмитента. Подтверждение — первое значимое слово имени того
+// эмитента в названии бумаги («Kochav … Class A Ordinary Shares»).
+const NAME_STOP = new Set(['THE', 'CORP', 'CORPORATION', 'INC', 'INCORPORATED', 'CO', 'COMPANY', 'LTD', 'LIMITED', 'PLC', 'LLC', 'HOLDINGS',
+  'HOLDING', 'GROUP', 'ACQUISITION', 'ACQUISITIONS', 'TRUST', 'NEW', 'CLASS', 'SERIES', 'COMMON', 'STOCK', 'SHARES', 'ORDINARY']);
+export function foreignTicker(row, ref, t) {
+  const owners = tickerOwners(ref).get(bare(t));
+  if (!owners?.size || owners.has(Number(row.cik))) return false;
+  const sec = String(row.sec ?? '').toUpperCase();
+  for (const o of owners) {
+    const w = String(ref.get(o)?.name ?? '').toUpperCase().split(/[^A-Z0-9]+/).filter(x => x.length >= 3 && !NAME_STOP.has(x));
+    if (w.length && new RegExp(`\\b${w[0]}\\b`).test(sec)) return false;
+  }
+  return true;
+}
+
 // Тикер строки с учётом класса. closeAt(тикер, дата) — номинальное закрытие ряда на дату сделки (или null); ranges — реестр
 // символов (без него тикеры формы вне справочника кандидатами не становятся); nonCommon(название бумаги) — строка не обыкновенных
 // акций (её класс не выбирается). Ответ: { T, how }: how — 'ref' (как раньше), 'price' (по закрытию дня сделки), 'title' (по букве
@@ -267,7 +301,12 @@ export function resolveClass(row, ref, closeAt, { ranges = null, nonCommon = nul
   }
   priced.sort((a, b) => a.d - b.d);
   const [p1, p2] = priced;
-  const byPrice = p1 && (p2 ? p1.d <= CLASS_PX_MAX && p2.d >= 2 * p1.d + CLASS_PX_GAP : p1.d <= CLASS_PX_SOLO) ? p1.t : null;
+  let byPrice = p1 && (p2 ? p1.d <= CLASS_PX_MAX && p2.d >= 2 * p1.d + CLASS_PX_GAP : p1.d <= CLASS_PX_SOLO) ? p1.t : null;
+  // Чужой тикер формы (foreignTicker; ревью #36, п. 3) — только по сравнению цен: у своего кандидата тоже есть закрытие на день сделки,
+  // и цена явно ближе к чужому ряду. В одиночку (единственный ряд с ценой) и по букве класса он не выбирается — тогда справочник CIK.
+  const foreign = new Set(cands.filter(t => foreignTicker(row, ref, t)));
+  if (byPrice && foreign.has(byPrice) && !priced.some(p => !foreign.has(p.t))) byPrice = null;
+  const own = cands.filter(t => !foreign.has(t));
   // буква класса и тикер формы не выбирают ряд, чья цена явно не сходится с ценой формы: «Series C Liberty SiriusXM» при кандидатах
   // FWONA и FWONK — это не FWONK (Formula One серии C), а другой бизнес
   const dOf = new Map(priced.map(p => [p.t, p.d]));
@@ -276,9 +315,9 @@ export function resolveClass(row, ref, closeAt, { ranges = null, nonCommon = nul
   // и UA 4,99; по цене на краю порога выходил UA. Ряда у кандидата буквы нет («Class B» у Lennar, ряда LEN-B ещё нет) — тоже он, а не
   // единственный ряд с ценой. how — 'price', когда цена выбрала бы того же кандидата.
   const x = classLetter(row.sec);
-  if (x) {
-    const suf = suffixLetters(cands);
-    const fit = cands.filter(t => letterFits(suf.get(t), x));
+  if (x && own.length) {
+    const suf = suffixLetters(own);
+    const fit = own.filter(t => letterFits(suf.get(t), x));
     if (fit.length === 1 && plausible(fit[0])) return { T: fit[0], how: fit[0] === byPrice ? 'price' : 'title' };
   }
   if (byPrice) return { T: byPrice, how: 'price' };

@@ -33,7 +33,7 @@ import { applyGates, isPlanned, isNonCommon, isImplausible } from './lib/gates.m
 import { isEntityName, isPersonOwner, buildOwnerGroups, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection, typicalBuyValue } from './lib/routine.mjs';
 import { classifyFootnotes, rowFootnoteFlags } from './lib/footnotes.mjs';
-import { loadAllTrades, issuerCategory, resolveTicker, resolveClass, classCandidates, classFetchTickers, classListings, formTokens, normTicker, classLetter, lowsTicker } from './lib/universe.mjs';
+import { loadAllTrades, issuerCategory, resolveTicker, resolveClass, classCandidates, classFetchTickers, classListings, formTokens, normTicker, classLetter, lowsTicker, foreignTicker } from './lib/universe.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 process.env.MORNING_URL = 'http://127.0.0.1:9';        // отметки писем (notify.mjs) в тестах не уходят в боевой воркер
@@ -757,6 +757,31 @@ ok('issuerCategory: у мёртвого эмитента площадка бер
     // буква C подходит двум кандидатам (C и K) — неоднозначна, решает цена
     const tst = row(999001, 'TSTA, TSTC, TSTK', 'Class C Common Stock', 10, '2026-03-02');
     assert.deepEqual(resolveClass(tst, ref2, closeAt({ TSTA: 20, TSTC: 10.5, TSTK: 10.02 })), { T: 'TSTK', how: 'price' });
+  });
+
+  ok('классы акций (ревью #36, п. 3): тикер формы, который сейчас у другого эмитента, — только по сравнению цен или с его именем в названии бумаги', () => {
+    const ref3 = parseTickerRef({ fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+      [2076739, 'SC II Acquisition Corp.', 'SCII', 'Nasdaq'], [2076739, 'SC II Acquisition Corp.', 'SCIIR', 'Nasdaq'], [2076739, 'SC II Acquisition Corp.', 'SCIIU', 'Nasdaq'],
+      [2053799, 'Kochav Defense Acquisition Corp.', 'KCHV', 'Nasdaq'], [2053799, 'Kochav Defense Acquisition Corp.', 'KCHVR', 'Nasdaq'],
+      [2053799, 'Kochav Defense Acquisition Corp.', 'KCHVU', 'Nasdaq'],
+    ] });
+    const rng = { KCHV: [[1, '2025-06-01', '2026-12-08']] };
+    // SC II Acquisition, форма 01.12.2025 с тикером «KCHV»: реестр подтверждает инструмент, но он — Kochav
+    const sc = row(2076739, 'KCHV', 'Class A Ordinary Shares', 10.02, '2025-12-01');
+    assert.deepEqual(classCandidates(sc, ref3, rng), ['SCII', 'KCHV'], 'ряд KCHV качается — он нужен для сравнения');
+    assert.equal(foreignTicker(sc, ref3, 'KCHV'), true); assert.equal(foreignTicker(sc, ref3, 'SCII'), false);
+    // ряда SCII на день сделки нет: KCHV — единственный ряд с ценой, раньше он и выбирался; теперь — справочник CIK
+    assert.deepEqual(resolveClass(sc, ref3, closeAt({ KCHV: 10.03 }), { ranges: rng }), { T: 'SCII', how: 'ref' });
+    // оба ряда с ценой, цены рядом — справочник
+    assert.deepEqual(resolveClass(sc, ref3, closeAt({ KCHV: 10.03, SCII: 10.05 }), { ranges: rng }), { T: 'SCII', how: 'ref' });
+    // сравнение цен: свой ряд явно далеко, чужой рядом — чужой
+    assert.deepEqual(resolveClass(sc, ref3, closeAt({ KCHV: 10.03, SCII: 14.0 }), { ranges: rng }), { T: 'KCHV', how: 'price' });
+    // название бумаги называет того эмитента — кандидат как свой
+    const named = { ...sc, sec: 'Kochav Defense Class A Ordinary Shares' };
+    assert.equal(foreignTicker(named, ref3, 'KCHV'), false);
+    assert.deepEqual(resolveClass(named, ref3, closeAt({ KCHV: 10.03 }), { ranges: rng }), { T: 'KCHV', how: 'price' });
+    // тикера нет в справочнике (LSXMK: класс ушёл, ряд остался) — чужим не считается, как раньше
+    assert.equal(foreignTicker(row(1560385, 'LSXMK', 'Series C Liberty SiriusXM Common Stock', 29.22, '2024-03-05'), ref, 'LSXMK'), false);
   });
 
   ok('классы акций: ряды для загрузки и ключ слоя минимумов', () => {
