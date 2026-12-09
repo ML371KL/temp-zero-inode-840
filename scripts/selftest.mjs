@@ -3266,7 +3266,7 @@ rmSync(NTMP, { recursive: true, force: true });
 // С 07.12.2026 SEC не выкладывает form.ГГГГММДД.idx — только index.ГГГГММДД.json. Без чтения JSON сборка видела «индекс не вышел», а прогон
 // с датой следующих суток помечал будний день праздником SEC: формы дня терялись, контур B молчал (справочник «не годен»).
 {
-  const { parseDayIndexJson, dayIndexUrls, PARSER_REV } = await import('./lib/edgar.mjs');
+  const { parseDayIndexJson, dayIndexUrls, fetchDayIndex, PARSER_REV } = await import('./lib/edgar.mjs');
   const { parseFpiIdx } = await import('./lib/fpi.mjs');
   const jrow = (form, cik, day, path) => ({ cik: String(cik), companyName: `CO ${cik}`, formType: form, dateFiled: day.replace(/-/g, ''), fileName: path,
     url: `http://www.sec.gov/Archives/${path.replace(/\.txt$/, '-index.htm')}` });
@@ -3282,17 +3282,21 @@ rmSync(NTMP, { recursive: true, force: true });
     const r = parseDayIndexJson(JSON.stringify(rows));
     assert.deepEqual(r.entries.map(e => [e.form, e.cik, e.acc]), [['4', 1269019, '0000000009-26-000001'], ['4', 555000, '0000000009-26-000001'], ['4/A', 555001, '0000000009-26-000002']]);
     assert.deepEqual(r.fpi, [{ cik: 808439, date: '2026-12-08' }, { cik: 808440, date: '2026-12-04' }]);
+    assert.equal(r.bad, 1, 'строка с CIK не числом — пропущена со счётчиком');
     const t = idxText(rows);
     assert.deepEqual(r.entries, parseFormIdx(t), 'строки формы 4 — как из form.idx');
     assert.deepEqual(r.fpi, parseFpiIdx(t), 'отчёты иностранных эмитентов — как из form.idx');
   });
 
-  ok('индекс JSON: не тот вид или без единой формы 4 — исключение, а не пустой день', () => {
+  ok('индекс JSON: не JSON или не массив — исключение; битые строки пропускаются со счётчиком; без форм 4 — пустой список', () => {
     assert.throws(() => parseDayIndexJson('<html>busy</html>'), /не разобран/);
     assert.throws(() => parseDayIndexJson('{"directory":{"item":[]}}'), /не массив/);
-    assert.throws(() => parseDayIndexJson('[{"cik":"1","fileName":"edgar/data/1/a.txt"}]'), /formType/);
-    assert.throws(() => parseDayIndexJson(JSON.stringify([jrow('8-K', 1, '2026-12-08', 'edgar/data/1/0000000001-26-000001.txt')])), /без единой формы 4/);
-    assert.throws(() => parseDayIndexJson('[]'), /без единой формы 4/);
+    const r = parseDayIndexJson(JSON.stringify([{ cik: '1', fileName: 'edgar/data/1/a.txt' }, null, { cik: '2', formType: null, fileName: 'x' },
+      jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt')]));
+    assert.equal(r.bad, 3, 'строки без formType/fileName и null — пропущены, не роняют день');
+    assert.deepEqual(r.entries.map(e => e.acc), ['0000000009-26-000001']);
+    assert.deepEqual(parseDayIndexJson(JSON.stringify([jrow('8-K', 1, '2026-12-08', 'edgar/data/1/0000000001-26-000001.txt')])).entries, []);
+    assert.deepEqual(parseDayIndexJson('[]'), { entries: [], fpi: [], bad: 0 });
   });
 
   ok('индекс: адреса .idx и .json дня', () => {
@@ -3337,6 +3341,7 @@ rmSync(NTMP, { recursive: true, force: true });
       const day = `${m[2]}-${m[3]}-${m[4]}`;
       const v = m[1] === 'form' && m[5] === 'idx' ? idxDays[day] : m[1] === 'index' && m[5] === 'json' ? jsonDays[day] : undefined;
       if (v === undefined) { res.writeHead(403, { 'content-type': 'application/xml' }); res.end(S3_MISS); return; }
+      if (v === '500') { res.writeHead(500); res.end('busy'); return; }
       res.writeHead(200, { 'content-type': m[5] === 'json' ? 'application/octet-stream' : 'text/plain' }); res.end(v); return;
     }
     const f = files[url.replace(/^\/Archives\//, '')];
@@ -3398,6 +3403,65 @@ rmSync(NTMP, { recursive: true, force: true });
       const probes = hitsJ.slice(n0).filter(h => /20261126/.test(h));
       assert.equal(probes.length, 2, `26.11: .idx и .json — ${probes.join(', ')}`);
       assert.equal(hitsJ.slice(n0).filter(h => /\.txt$/.test(h)).length, 0, 'пройденные дни заново не качаются');
+    });
+
+    await okAsync('индекс JSON: перечитка ложного праздника не откатывает lastDay и не качает заново уже собранные дни', async () => {
+      // 08.12 уже собран (например, по .idx или прошлым прогоном), 07.12 помечен праздником
+      startState({ lastDay: '2026-12-08', coverage: { '2026-12-07': { status: 'holiday', at: '2026-12-09T03:30:00Z' }, '2026-12-08': { status: 'complete', indexed: 1, collected: 1, at: '2026-12-09T03:40:00Z' } } });
+      const n0 = hitsJ.length;
+      const r = await runLiveJ('2026-12-09');
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а индекс есть \(json/);
+      const s = stJ();
+      assert.equal(s.lastDay, '2026-12-08', 'lastDay не откатился');
+      assert.equal(s.coverage['2026-12-07'].status, 'complete');
+      assert.equal(s.coverage['2026-12-08'].collected, 1, 'покрытие собранного дня не тронуто');
+      const got = hitsJ.slice(n0).filter(h => /\.txt$/.test(h));
+      assert.ok(!got.some(h => h.includes(C)), `подача 08.12 заново не качалась: ${got.join(', ')}`);
+      assert.equal(got.filter(h => h.includes(A)).length, 1, 'подача под двумя CIK — один раз');
+      assert.equal(hitsJ.slice(n0).filter(h => /20261207\.json$/.test(h)).length, 1, 'индекс 07.12 скачан один раз');
+      assert.deepEqual(rowsJ().map(x => x.t).sort(), ['AAA', 'BBB']);
+    });
+
+    await okAsync('индекс JSON без единой формы 4: у свежего дня — не пройден, у старого — пройден с пометкой', async () => {
+      jsonDays['2026-12-09'] = JSON.stringify([jrow('8-K', 2488, '2026-12-09', 'edgar/data/2488/0000002488-26-000224.txt')]);
+      try {
+        startState({ lastDay: '2026-12-08' });
+        const r1 = await runLiveJ('2026-12-10');
+        assert.equal(r1.code, 0, r1.out);
+        let s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'not-published', JSON.stringify(s.coverage['2026-12-09']));
+        assert.match(s.coverage['2026-12-09'].error, /без единой формы 4/);
+        assert.equal(s.lastDay, '2026-12-08', 'свежий день не пройден — следующий прогон спросит снова');
+        const r2 = await runLiveJ('2026-12-11');
+        assert.equal(r2.code, 0, r2.out);
+        s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'complete');
+        assert.equal(s.coverage['2026-12-09'].indexed, 0);
+        assert.match(s.coverage['2026-12-09'].error, /без единой формы 4/, 'пометка видна в покрытии');
+        assert.equal(s.lastDay, '2026-12-09', 'старый день не держит конвейер');
+      } finally { delete jsonDays['2026-12-09']; }
+    });
+
+    await okAsync('индекс: .json — первым; сбой .idx его не скрывает; HTML с кодом 200 вместо JSON — «не скачался»; оба файла — берётся .json', async () => {
+      const prev = { base: process.env.EDGAR_BASE, back: process.env.POLITE_BACKOFF_MS };
+      process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
+      idxDays['2026-12-02'] = '500';
+      jsonDays['2026-12-02'] = JSON.stringify([jrow('4', 555000, '2026-12-02', pathJ(555000, E))]);
+      jsonDays['2026-12-03'] = '<html><body>Service Unavailable</body></html>';
+      jsonDays['2026-12-04'] = JSON.stringify([jrow('4', 555000, '2026-12-04', pathJ(555000, E)), jrow('4', 555000, '2026-12-04', pathJ(555000, B))]);
+      try {
+        const r2 = await fetchDayIndex('2026-12-02', { retries: 0 });
+        assert.equal(r2.source, 'json'); assert.equal(r2.entries.length, 1);
+        await assert.rejects(fetchDayIndex('2026-12-03', { retries: 0 }), /не разобран/);
+        const r4 = await fetchDayIndex('2026-12-04', { retries: 0 });
+        assert.equal(r4.source, 'json', 'оба файла — берётся .json'); assert.equal(r4.entries.length, 2);
+        const mb = await import('./vps/morning-build.mjs');
+        assert.equal(await mb.indexAvailable('2026-12-02'), true, '.idx отвечает 500, а .json есть — индекс есть');
+      } finally {
+        delete idxDays['2026-12-02']; delete jsonDays['2026-12-02']; delete jsonDays['2026-12-03']; delete jsonDays['2026-12-04'];
+        for (const [k, v] of [['EDGAR_BASE', prev.base], ['POLITE_BACKOFF_MS', prev.back]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      }
     });
 
     await okAsync('ночная сборка: индекс есть, если есть .idx или .json; нет обоих — false', async () => {

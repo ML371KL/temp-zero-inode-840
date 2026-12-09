@@ -296,48 +296,51 @@ export function uniqueFilings(entries) {
 // Корень архива EDGAR. Переопределяется только самотестами (EDGAR_BASE — локальный сервер).
 export const edgarBase = () => process.env.EDGAR_BASE ?? 'https://www.sec.gov';
 
-// Дневной индекс SEC: до 04.12.2026 — form.ГГГГММДД.idx; с 07.12.2026 SEC выкладывает только index.ГГГГММДД.json — массив подач
-// { cik, companyName, formType, dateFiled, fileName, url } с теми же строками, что form.idx (по строке на эмитента и на каждого
-// подателя; за 07–08.12 — 1 201 и 1 249 строк форм 4 и 4/A, 580 и 598 подач; в .idx за 04.12 — 1 087 и 526). Без .json прогон с датой следующих суток помечал будний
-// день «праздником SEC» (livecal.mjs, missingIndexVerdict), и его формы в историю не попадали.
+// Дневной индекс SEC: до 04.12.2026 — form.ГГГГММДД.idx; с 07.12.2026 form, master, crawler и sitemap за день SEC не выкладывает, есть
+// index.ГГГГММДД.json — массив подач { cik, companyName, formType, dateFiled, fileName, url } с теми же строками, что были в form.idx (по
+// строке на эмитента и на каждого подателя; совпадает строка в строку с company.ГГГГММДД.idx, который SEC выкладывает и сейчас). За 07–08.12 —
+// 1 201 и 1 249 строк форм 4 и 4/A, 580 и 598 подач. Без .json прогон с датой следующих суток помечал будний день «праздником SEC»
+// (livecal.mjs, missingIndexVerdict), и его формы в историю не попадали.
 export function dayIndexUrls(iso) {
   const [y, m, d] = iso.split('-');
   const dir = `${edgarBase()}/Archives/edgar/daily-index/${y}/QTR${Math.ceil(Number(m) / 3)}`;
   return { idx: `${dir}/form.${y}${m}${d}.idx`, json: `${dir}/index.${y}${m}${d}.json` };
 }
 const DAY_IDX_PATH_RE = /^edgar\/data\/\S+\.txt$/;
-// Разбор index.ГГГГММДД.json -> те же { entries, fpi }, что parseFormIdx и parseFpiIdx дают по form.idx. Не тот вид (не массив, строки без
-// formType/fileName) или ни одной формы 4 — исключение, а не «пустой день»: такой ответ не должен закрыть день полным с нулём подач
-// (для прогона это «индекс не скачался» — день не пройден, следующий прогон спросит снова).
+// Разбор index.ГГГГММДД.json -> те же { entries, fpi }, что parseFormIdx и parseFpiIdx дают по form.idx, и bad — сколько строк не того вида
+// пропущено (form.idx к таким строкам так же терпим: они просто не совпадают с образцом). Исключение — только если это не JSON или не массив
+// (страница ошибки с кодом 200): такой ответ — «индекс не скачался», а не пустой день. День без единой формы 4 решает прогон (live.mjs).
 export function parseDayIndexJson(text) {
   let rows;
   try { rows = JSON.parse(text); } catch (e) { throw new Error(`дневной индекс JSON не разобран: ${e.message}`); }
   if (!Array.isArray(rows)) throw new Error('дневной индекс JSON не того вида: не массив');
   const entries = [], fpi = [];
+  let bad = 0;
   for (const r of rows) {
-    if (!r || typeof r.formType !== 'string' || typeof r.fileName !== 'string') throw new Error('дневной индекс JSON не того вида: строка без formType/fileName');
+    if (!r || typeof r.formType !== 'string' || typeof r.fileName !== 'string') { bad++; continue; }
     const form = r.formType.trim(), path = r.fileName.trim(), cik = Number(r.cik);
-    if (!Number.isInteger(cik) || cik <= 0 || cik >= 1e10) continue;
+    if (!Number.isInteger(cik) || cik <= 0 || cik >= 1e10) { bad++; continue; }
     if ((form === '4' || form === '4/A') && DAY_IDX_PATH_RE.test(path)) entries.push({ form, cik, path, acc: accOfPath(path) });
     else if (FPI_FORM_RE.test(form)) {
       const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(String(r.dateFiled ?? '').trim());
       if (m) fpi.push({ cik, date: `${m[1]}-${m[2]}-${m[3]}` });
     }
   }
-  if (!entries.length) throw new Error(`дневной индекс JSON без единой формы 4 (строк ${rows.length})`);
-  return { entries, fpi };
+  return { entries, fpi, bad };
 }
 
-// Дневной индекс. entries === null — файла нет ни в .idx, ни в .json (праздник или ещё не вышел: SEC отвечает 403 хранилища).
-// Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и «не достучались» — разные вещи. source — 'idx' | 'json'.
+// Дневной индекс. entries === null — файла нет ни в .json, ни в .idx (праздник или ещё не вышел: SEC отвечает 403 хранилища).
+// Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и «не достучались» — разные вещи. source — 'json' | 'idx'.
+// Первым спрашивается .json: .idx SEC больше не выкладывает, и его сбой не должен скрывать живой .json; .idx — для дней до 07.12.2026
+// (перечитывание окна) и на случай, если SEC его вернёт.
 export async function fetchDayIndex(iso, { retries = 4 } = {}) {
   const urls = dayIndexUrls(iso);
-  const { status, body } = await politeFetch(urls.idx, { as: 'text', retries });
-  // fpi — строки того же индекса с отчётами иностранных частных эмитентов (20-F, 40-F, 6-K): справочник lib/fpi.mjs
-  if (body) return { status, source: 'idx', entries: parseFormIdx(body), fpi: parseFpiIdx(body) };
   const j = await politeFetch(urls.json, { as: 'text', retries });
-  if (!j.body) return { status: j.status, entries: null };
-  return { status: j.status, source: 'json', ...parseDayIndexJson(j.body) };
+  if (j.body) return { status: j.status, source: 'json', ...parseDayIndexJson(j.body) };
+  const { status, body } = await politeFetch(urls.idx, { as: 'text', retries });
+  if (!body) return { status, entries: null };
+  // fpi — строки того же индекса с отчётами иностранных частных эмитентов (20-F, 40-F, 6-K): справочник lib/fpi.mjs
+  return { status, source: 'idx', entries: parseFormIdx(body), fpi: parseFpiIdx(body) };
 }
 
 // ---- Парсер XML Form 4 ----

@@ -84,8 +84,8 @@ export function d0Verdict(plan, day, lastChance = false) {
 const node = (script, args, o) => run(process.execPath, ['--max-old-space-size=3072', join(CODE, script), ...args], { cwd: CODE, label: script, ...o });
 
 // ---------- шаги ----------
-// Есть ли дневной индекс SEC за day: form.ГГГГММДД.idx, а с 07.12.2026 — index.ГГГГММДД.json (lib/edgar.mjs, dayIndexUrls). true — есть,
-// false — нет ни того, ни другого (403/404 хранилища), null — SEC не ответила определённо (.json спрашиваем, только если .idx точно нет).
+// Есть ли дневной индекс SEC за day: index.ГГГГММДД.json (с 07.12.2026), иначе form.ГГГГММДД.idx (lib/edgar.mjs, dayIndexUrls). true — есть,
+// false — нет ни того, ни другого (403/404 хранилища), null — SEC не ответила определённо (.idx спрашиваем, только если .json точно нет).
 async function headStatus(url) {
   try {
     const r = await fetch(url, { method: 'HEAD', headers: { 'User-Agent': SEC_UA }, signal: AbortSignal.timeout(20000) });
@@ -96,10 +96,10 @@ async function headStatus(url) {
 }
 export async function indexAvailable(day) {
   const urls = dayIndexUrls(day);
-  const idx = await headStatus(urls.idx);
+  const json = await headStatus(urls.json);
   // SEC не ответила определённо — второй адрес не спрашиваем: это та же SEC, а проба на последней попытке ограничена по времени
-  if (idx !== false) return idx;
-  return headStatus(urls.json);
+  if (json !== false) return json;
+  return headStatus(urls.idx);
 }
 // До tries проб подряд, пока SEC не ответит определённо (есть индекс / нет индекса); null — не ответила ни разу
 export async function indexProbe(day, tries = 1) {
