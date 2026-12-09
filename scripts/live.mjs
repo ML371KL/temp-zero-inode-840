@@ -7,7 +7,8 @@
 //   state.coverage = { "ГГГГ-ММ-ДД": { status, indexed, collected, pending, at } } за последние 40 дней подачи;
 //   status ∈ complete | partial | holiday | not-published; indexed — уникальные подачи Form 4/4A дневного индекса (form.idx; с 07.12.2026 — index.json),
 //   collected — разобранные, pending — ждут добора, at — когда день закрыт (UTC). Необязательные: gone, error,
-//   fromFeed (сколько из collected взято из журнала ленты, а не скачано, — только сборка на сервере).
+//   fromFeed (сколько из collected взято из журнала ленты, а не скачано, — только сборка на сервере), bad (сколько строк индекса JSON
+//   не того вида пропущено).
 //
 // Сбои сети не роняют прогон (до 11.2026 исключение на пробе индекса следующего дня роняло весь
 // daily.yml до сборки и письма — 28.10.2026): день ≥ сегодня−1 — «ещё не вышел», стоп; прошлый день —
@@ -134,7 +135,7 @@ async function pool(items, n, fn, stop = () => false) {
 // следующему прогону.
 const RL_STREAK_MAX = Number(argVal('--ratelimit-streak', '3'));
 let rlStreak = 0, secBlocked = false;
-async function download(paths) {
+async function download(paths, forDay = day) {
   let lastErr = null;
   for (const p of paths) {
     try {
@@ -146,7 +147,7 @@ async function download(paths) {
   const msg = String(lastErr.message ?? lastErr);
   if (/лимит SEC/.test(msg) && ++rlStreak >= RL_STREAK_MAX && !secBlocked) {
     secBlocked = true;
-    lastError = { at: nowIso(), day, msg: `лимит SEC: ${rlStreak} подачи подряд — дальше в этом прогоне не запрашиваем` };
+    lastError = { at: nowIso(), day: forDay, msg: `лимит SEC: ${rlStreak} подачи подряд — дальше в этом прогоне не запрашиваем` };
     console.log(`[live] SEC режет запросы (${rlStreak} подачи подряд с 403 лимита) — остаток в добор, дальше в этом прогоне SEC не трогаем`);
   }
   return { error: msg };
@@ -269,7 +270,7 @@ async function collectDay(d, { entries, fpi, source, bad = 0 }) {
       if (!prevPending[f.acc]) pend(d, f.acc, ps, secBlocked ? 'лимит SEC' : 'бюджет времени', false);
       continue;
     }
-    const res = await download(ps);
+    const res = await download(ps, d);
     if (res.txt) {
       ingest(res.txt, f.acc, d); filingsDone++; collected++;
       if (pending[d]) delete pending[d][f.acc];
@@ -281,13 +282,13 @@ async function collectDay(d, { entries, fpi, source, bad = 0 }) {
     let back = 0;
     for (const f of noFile) {
       if (budgetHit || overBudget() || secBlocked) break;
-      const res = await download(paths.get(f.acc));
+      const res = await download(paths.get(f.acc), d);
       if (res.txt) { ingest(res.txt, f.acc, d); filingsDone++; collected++; back++; delete pending[d][f.acc]; }
       else if (!res.gone) pend(d, f.acc, paths.get(f.acc), res.error, false);   // повтор упал по сети — причина в доборе уже не «нет файла»
     }
     console.log(`[live] ${d}: «нет файла» по ${noFile.length} подачам индекса — повтор в конце прохода вернул ${back}, в доборе ${noFile.length - back}`);
   }
-  coverage[d] = { indexed: filings.length, collected, ...(gone ? { gone } : {}), ...(fromFeed ? { fromFeed } : {}), at: nowIso(), ...(secBlocked ? { error: 'лимит SEC' } : {}) };
+  coverage[d] = { indexed: filings.length, collected, ...(gone ? { gone } : {}), ...(fromFeed ? { fromFeed } : {}), ...(bad ? { bad } : {}), at: nowIso(), ...(secBlocked ? { error: 'лимит SEC' } : {}) };
   settle(d);
   console.log(`[live] ${d}: ${filings.length} подач (${entries.length} строк индекса${source === 'json' ? ' JSON' : ''}${bad ? `, строк не того вида пропущено ${bad}` : ''}), собрано ${collected}${fromFeed ? ` (из журнала ленты ${fromFeed}, скачано ${collected - fromFeed})` : ''}, ждут ${pendingCount(d)}, всего строк ${byKey.size}`);
   return budgetHit;
@@ -295,22 +296,26 @@ async function collectDay(d, { entries, fpi, source, bad = 0 }) {
 
 // С 07.12.2026 SEC не выкладывает form.ГГГГММДД.idx — только index.ГГГГММДД.json (lib/edgar.mjs, fetchDayIndex). Код до правки JSON не видел,
 // и прогон с датой следующих суток помечал будний день «праздником SEC» (missingIndexVerdict): формы дня в историю не попадали, а сам день
-// больше не перечитывался. Поэтому будний «праздник» окна последних REDO_HOLIDAY_DAYS дней спрашиваем снова (у настоящего праздника —
-// две пробы 403 хранилища за прогон, без долгих повторов): индекс есть — собираем этот день на месте (collectDay). Проход новых дней,
-// lastDay и уже собранные дни после него не трогаются.
+// больше не перечитывался. Поэтому после прохода новых дней (их бюджет — первым) будний «праздник» и день, закрытый по индексу JSON без
+// единой формы 4 (EMPTY_JSON), в окне последних REDO_HOLIDAY_DAYS дней спрашиваем снова (у настоящего праздника — две пробы 403 хранилища за
+// прогон, без долгих повторов): в индексе есть формы 4 — собираем этот день на месте (collectDay). Проход новых дней, lastDay и уже собранные
+// дни после него не трогаются; дни, пройденные в этом прогоне, не спрашиваются.
 const REDO_HOLIDAY_DAYS = Number(argVal('--redo-holiday-days', '21'));
+const EMPTY_JSON = 'индекс JSON без единой формы 4';
+const doneThisRun = new Set();
+const redoable = c => c?.status === 'holiday' || (c?.indexed === 0 && c?.error === EMPTY_JSON);
 async function redoFalseHolidays() {
   const since = addDaysIso(today, -REDO_HOLIDAY_DAYS);
-  const cands = Object.keys(coverage).filter(d => coverage[d]?.status === 'holiday' && !isWeekend(d) && d >= since && d >= from && d < day).sort();
+  const cands = Object.keys(coverage).filter(d => redoable(coverage[d]) && !isWeekend(d) && d >= since && d >= from && d < day && !doneThisRun.has(d)).sort();
   for (const d of cands) {
     if (overBudget() || secBlocked) return;
     let r;
     try { r = await fetchDayIndex(d, { retries: Math.min(RETRIES, 1) }); }
-    catch (e) { console.log(`[live] ${d}: проверка «праздника SEC» не удалась (${String(e.message ?? e)}) — в следующем прогоне`); continue; }
-    if (!r.entries) continue;
-    console.log(`[live] ${d}: был помечен праздником SEC, а индекс есть (${r.source}, строк ${r.entries.length}) — собираю день`);
+    catch (e) { console.log(`[live] ${d}: повторная проба индекса не удалась (${String(e.message ?? e)}) — в следующем прогоне`); continue; }
+    if (!r.entries?.length) continue;
+    const was = coverage[d].status === 'holiday' ? 'был помечен праздником SEC' : 'был закрыт пустым';
+    console.log(`[live] ${d}: ${was}, а в индексе есть формы 4 (${r.source}, строк ${r.entries.length}) — собираю день`);
     const budgetHit = await collectDay(d, r);
-    if (r.source === 'json' && !r.entries.length) coverage[d].error = 'индекс JSON без единой формы 4';
     daysDone++;
     if (budgetHit) return;
   }
@@ -323,7 +328,7 @@ async function run() {
     if (d < addDaysIso(today, -40)) { delete pending[d]; continue; }
     for (const [acc, p] of Object.entries(pending[d])) {
       if (overBudget() || secBlocked) break;
-      const res = await download(p.paths);
+      const res = await download(p.paths, d);
       if (res.txt) {
         ingest(res.txt, acc, d); filingsDone++; picked++;
         delete pending[d][acc];
@@ -348,14 +353,11 @@ async function run() {
     for (const [acc, r] of badAcc) {
       if (overBudget() || secBlocked) break;
       const path = `edgar/data/${r.cik}/${acc.replace(/-/g, '')}/${acc}.txt`;
-      const res = await download([path]);
+      const res = await download([path], r.fdate);
       if (res.txt) { ingest(res.txt, acc, r.fdate, { replace: true }); fixed++; filingsDone++; } else failed++;
     }
     console.log(`[live] перечитаны подачи с датой в поясе: ${fixed} из ${badAcc.size}${failed ? `, не удалось ${failed}` : ''}`);
   }
-
-  // ---------- 2а. будний день, помеченный праздником SEC, у которого индекс всё же есть ----------
-  await redoFalseHolidays();
 
   // ---------- 3. новые дни ----------
   outer:
@@ -386,24 +388,29 @@ async function run() {
         break;
       }
       coverage[day] = { status: 'holiday', at: nowIso() };
+      doneThisRun.add(day);
       console.log(`[live] ${day}: индекса нет, следующий рабочий день его уже не ждёт — праздник SEC`);
       lastCompleted = day; day = addDaysIso(day, 1);
       continue;
     }
     if (source === 'json' && !entries.length && isFreshDay(day)) {
       // Свежий день, в индексе JSON ни одной формы 4 — скорее недовыложенный файл, чем пустой день: не проходим, следующий прогон спросит снова
-      coverage[day] = { ...(coverage[day] ?? {}), status: 'not-published', error: 'индекс JSON без единой формы 4', at: nowIso() };
+      coverage[day] = { ...(coverage[day] ?? {}), status: 'not-published', error: EMPTY_JSON, at: nowIso() };
       console.log(`[live] ${day}: в индексе JSON ни одной формы 4 — день не пройден, стоп`);
       break;
     }
     const budgetHit = await collectDay(day, { entries, fpi, source, bad });
-    if (source === 'json' && !entries.length) coverage[day].error = 'индекс JSON без единой формы 4';
+    if (source === 'json' && !entries.length) coverage[day].error = EMPTY_JSON;
+    doneThisRun.add(day);
     lastCompleted = day;
     daysDone++;
     if (daysDone % 5 === 0) save();
     if (budgetHit) break outer;
     day = addDaysIso(day, 1);
   }
+
+  // ---------- 3а. будний «праздник SEC» или пустой день, у которого в индексе есть формы 4 (после новых дней: их бюджет — первым) ----------
+  await redoFalseHolidays();
 
   // Начальное наполнение справочника отчётов — после форм дня: при медленной SEC пять квартальных индексов не должны съесть
   // бюджет, отведённый новому дню (остаток доберётся следующим прогоном)
@@ -437,7 +444,7 @@ async function run() {
         for (const e of entries) (paths.get(e.acc) ?? paths.set(e.acc, []).get(e.acc)).push(e.path);
         const stopNow = () => Date.now() - rStart >= REREAD_BUDGET_MS || overBudget() || secBlocked;
         const ok = await pool(uniqueFilings(entries), REREAD_CONCURRENCY, async f => {
-          const res = await download(paths.get(f.acc));
+          const res = await download(paths.get(f.acc), d);
           if (res.txt) { ingest(res.txt, f.acc, d, { replace: true }); n++; }
         }, stopNow);
         if (!ok) break;   // день не дочитан — продолжим с него

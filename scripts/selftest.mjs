@@ -3288,15 +3288,27 @@ rmSync(NTMP, { recursive: true, force: true });
     assert.deepEqual(r.fpi, parseFpiIdx(t), 'отчёты иностранных эмитентов — как из form.idx');
   });
 
-  ok('индекс JSON: не JSON или не массив — исключение; битые строки пропускаются со счётчиком; без форм 4 — пустой список', () => {
+  ok('индекс JSON: не JSON или не массив — исключение; редкие битые строки пропускаются со счётчиком; без форм 4 — пустой список', () => {
     assert.throws(() => parseDayIndexJson('<html>busy</html>'), /не разобран/);
     assert.throws(() => parseDayIndexJson('{"directory":{"item":[]}}'), /не массив/);
+    const other = [1, 2, 3, 4].map(i => jrow('8-K', 2480 + i, '2026-12-08', `edgar/data/${2480 + i}/0000002488-26-00022${i}.txt`));
     const r = parseDayIndexJson(JSON.stringify([{ cik: '1', fileName: 'edgar/data/1/a.txt' }, null, { cik: '2', formType: null, fileName: 'x' },
-      jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt')]));
+      jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt'), ...other]));
     assert.equal(r.bad, 3, 'строки без formType/fileName и null — пропущены, не роняют день');
     assert.deepEqual(r.entries.map(e => e.acc), ['0000000009-26-000001']);
     assert.deepEqual(parseDayIndexJson(JSON.stringify([jrow('8-K', 1, '2026-12-08', 'edgar/data/1/0000000001-26-000001.txt')])).entries, []);
     assert.deepEqual(parseDayIndexJson('[]'), { entries: [], fpi: [], bad: 0 });
+  });
+
+  ok('индекс JSON: SEC сменила вид файла (поле переименовано) — исключение, а не тихий пустой день', () => {
+    const rows = [jrow('4', 555000, '2026-12-08', 'edgar/data/555000/0000000009-26-000001.txt'), jrow('4', 555001, '2026-12-08', 'edgar/data/555001/0000000009-26-000002.txt'),
+      jrow('8-K', 2488, '2026-12-08', 'edgar/data/2488/0000002488-26-000223.txt')];
+    const renamed = rows.map(({ formType, ...x }) => ({ ...x, form_type: formType }));
+    assert.throws(() => parseDayIndexJson(JSON.stringify(renamed)), /сменила вид файла/, 'все строки без formType');
+    const half = [...rows, ...renamed.slice(0, 2), { cik: '7', formType: '4' }];
+    assert.throws(() => parseDayIndexJson(JSON.stringify(half)), /строк не того вида 3 из 6.*сменила вид/, 'битых строк половина и больше — тоже');
+    const fewBad = [...rows, { cik: 'x', formType: '4', fileName: 'edgar/data/1/0000000009-26-000009.txt' }];
+    assert.equal(parseDayIndexJson(JSON.stringify(fewBad)).bad, 1, 'одна битая строка из четырёх — не смена вида');
   });
 
   ok('индекс: адреса .idx и .json дня', () => {
@@ -3384,7 +3396,9 @@ rmSync(NTMP, { recursive: true, force: true });
       startState({ lastDay: '2026-12-07', coverage: { '2026-11-26': { status: 'holiday', at: '2026-11-27T03:30:00Z' }, '2026-12-07': { status: 'holiday', at: '2026-12-09T03:30:00Z' } } });
       const r = await runLiveJ('2026-12-09');
       assert.equal(r.code, 0, r.out);
-      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а индекс есть \(json/);
+      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а в индексе есть формы 4 \(json/);
+      assert.ok(r.out.indexOf('2026-12-08: 1 подач') >= 0 && r.out.indexOf('2026-12-08: 1 подач') < r.out.indexOf('2026-12-07: был помечен'),
+        'сначала новый день (его бюджет — первым), потом перечитка');
       const s = stJ();
       assert.equal(s.coverage['2026-12-07'].status, 'complete', JSON.stringify(s.coverage));
       assert.equal(s.coverage['2026-12-08'].status, 'complete');
@@ -3411,7 +3425,7 @@ rmSync(NTMP, { recursive: true, force: true });
       const n0 = hitsJ.length;
       const r = await runLiveJ('2026-12-09');
       assert.equal(r.code, 0, r.out);
-      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а индекс есть \(json/);
+      assert.match(r.out, /2026-12-07: был помечен праздником SEC, а в индексе есть формы 4 \(json/);
       const s = stJ();
       assert.equal(s.lastDay, '2026-12-08', 'lastDay не откатился');
       assert.equal(s.coverage['2026-12-07'].status, 'complete');
@@ -3440,6 +3454,37 @@ rmSync(NTMP, { recursive: true, force: true });
         assert.equal(s.coverage['2026-12-09'].indexed, 0);
         assert.match(s.coverage['2026-12-09'].error, /без единой формы 4/, 'пометка видна в покрытии');
         assert.equal(s.lastDay, '2026-12-09', 'старый день не держит конвейер');
+        assert.doesNotMatch(r2.out, /2026-12-09: был закрыт пустым/, 'день, пройденный в этом прогоне, перечиткой не спрашивается');
+        // SEC довыложила формы дня — день, закрытый пустым, перечитывается следующим прогоном
+        jsonDays['2026-12-09'] = JSON.stringify([jrow('4', 555000, '2026-12-09', pathJ(555000, E))]);
+        const r3 = await runLiveJ('2026-12-11');
+        assert.equal(r3.code, 0, r3.out);
+        assert.match(r3.out, /2026-12-09: был закрыт пустым, а в индексе есть формы 4 \(json/);
+        s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'complete');
+        assert.equal(s.coverage['2026-12-09'].indexed, 1);
+        assert.equal(s.coverage['2026-12-09'].error, undefined, 'пометка снята');
+        assert.equal(s.lastDay, '2026-12-09');
+      } finally { delete jsonDays['2026-12-09']; }
+    });
+
+    await okAsync('индекс JSON другого вида (SEC переименовала поле): день не пройден с ошибкой в покрытии, после возврата вида — собран', async () => {
+      const good = [jrow('4', 555000, '2026-12-09', pathJ(555000, E))];
+      jsonDays['2026-12-09'] = JSON.stringify(good.map(({ formType, ...x }) => ({ ...x, form_type: formType })));
+      try {
+        startState({ lastDay: '2026-12-08' });
+        const r1 = await runLiveJ('2026-12-11');
+        assert.equal(r1.code, 0, r1.out);
+        let s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'partial', JSON.stringify(s.coverage['2026-12-09']));
+        assert.match(s.coverage['2026-12-09'].error, /сменила вид файла/);
+        assert.equal(s.lastDay, '2026-12-08', 'день не закрыт пустым — сборка стоит с ошибкой');
+        jsonDays['2026-12-09'] = JSON.stringify(good);
+        const r2 = await runLiveJ('2026-12-11');
+        assert.equal(r2.code, 0, r2.out);
+        s = stJ();
+        assert.equal(s.coverage['2026-12-09'].status, 'complete');
+        assert.equal(s.lastDay, '2026-12-09');
       } finally { delete jsonDays['2026-12-09']; }
     });
 

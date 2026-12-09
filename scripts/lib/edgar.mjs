@@ -308,8 +308,10 @@ export function dayIndexUrls(iso) {
 }
 const DAY_IDX_PATH_RE = /^edgar\/data\/\S+\.txt$/;
 // Разбор index.ГГГГММДД.json -> те же { entries, fpi }, что parseFormIdx и parseFpiIdx дают по form.idx, и bad — сколько строк не того вида
-// пропущено (form.idx к таким строкам так же терпим: они просто не совпадают с образцом). Исключение — только если это не JSON или не массив
-// (страница ошибки с кодом 200): такой ответ — «индекс не скачался», а не пустой день. День без единой формы 4 решает прогон (live.mjs).
+// пропущено (form.idx к таким строкам так же терпим: они просто не совпадают с образцом). Исключение — «индекс не скачался», а не пустой
+// день: это не JSON или не массив (страница ошибки с кодом 200), либо строк не того вида половина и больше или ни одной формы 4 при битых
+// строках — SEC сменила вид файла (переименовала поле): день не должен тихо закрыться пустым, сборка встаёт с ошибкой в покрытии.
+// День без единой формы 4 при годных строках решает прогон (live.mjs).
 export function parseDayIndexJson(text) {
   let rows;
   try { rows = JSON.parse(text); } catch (e) { throw new Error(`дневной индекс JSON не разобран: ${e.message}`); }
@@ -325,6 +327,9 @@ export function parseDayIndexJson(text) {
       const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(String(r.dateFiled ?? '').trim());
       if (m) fpi.push({ cik, date: `${m[1]}-${m[2]}-${m[3]}` });
     }
+  }
+  if (bad && (!entries.length || bad * 2 >= rows.length)) {
+    throw new Error(`дневной индекс JSON: строк не того вида ${bad} из ${rows.length}, форм 4 — ${entries.length}: похоже, SEC сменила вид файла`);
   }
   return { entries, fpi, bad };
 }
