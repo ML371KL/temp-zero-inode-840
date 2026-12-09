@@ -736,6 +736,29 @@ ok('issuerCategory: у мёртвого эмитента площадка бер
     assert.deepEqual(resolveClass(row(43920, 'GEF', 'Class B Preferred', 70.2), ref, at, { nonCommon: s => /preferred/i.test(s) }), { T: 'GEF', how: 'ref' });
   });
 
+  ok('классы акций (ревью #36, п. 1): однозначная буква класса — раньше цены; цена решает без буквы, при двух подходящих или явно чужой цене', () => {
+    const ref2 = parseTickerRef({ fields: ['cik', 'name', 'ticker', 'exchange'], data: [
+      [1336917, 'Under Armour', 'UAA', 'NYSE'], [1336917, 'Under Armour', 'UA', 'NYSE'],
+      [920760, 'LENNAR CORP /NEW/', 'LEN', 'NYSE'], [920760, 'LENNAR CORP /NEW/', 'LEN-B', 'NYSE'],
+      [999001, 'Test Tracking Co', 'TSTA', 'Nasdaq'], [999001, 'Test Tracking Co', 'TSTC', 'Nasdaq'], [999001, 'Test Tracking Co', 'TSTK', 'Nasdaq'],
+    ] });
+    // Under Armour 14.05.2026: форма «UA», «Class A», 4,97 при UAA 5,11 и UA 4,99 — по цене на краю порога выходил UA
+    const ua = row(1336917, 'UA', 'Class A Common Stock', 4.97, '2026-05-14');
+    assert.deepEqual(resolveClass(ua, ref2, closeAt({ UAA: 5.11, UA: 4.99 })), { T: 'UAA', how: 'title' });
+    // цена буквы явно не сходится (дальше 10%) — решает цена
+    assert.deepEqual(resolveClass(ua, ref2, closeAt({ UAA: 6.0, UA: 4.99 })), { T: 'UA', how: 'price' });
+    // Lennar «Class B»: ряда LEN-B нет, LEN рядом с ценой формы — раньше LEN по правилу одной цены
+    const len = row(920760, 'LEN', 'Class B Common Stock', 104.5, '2025-03-14');
+    assert.deepEqual(classCandidates(len, ref2), ['LEN', 'LEN-B']);
+    assert.deepEqual(resolveClass(len, ref2, closeAt({ LEN: 107.0 })), { T: 'LEN-B', how: 'title' });
+    assert.deepEqual(resolveClass(len, ref2, closeAt({ LEN: 112.0, 'LEN-B': 104.9 })), { T: 'LEN-B', how: 'price' }, 'цена и буква согласны — how прежний');
+    // «Class A» у Lennar: у LEN буквы нет, соседа LEN-A нет — выбирать не из чего, как раньше
+    assert.deepEqual(resolveClass(row(920760, 'LEN', 'Class A Common Stock', 115, '2025-03-14'), ref2, closeAt({ LEN: 115.2, 'LEN-B': 104.9 })), { T: 'LEN', how: 'ref' });
+    // буква C подходит двум кандидатам (C и K) — неоднозначна, решает цена
+    const tst = row(999001, 'TSTA, TSTC, TSTK', 'Class C Common Stock', 10, '2026-03-02');
+    assert.deepEqual(resolveClass(tst, ref2, closeAt({ TSTA: 20, TSTC: 10.5, TSTK: 10.02 })), { T: 'TSTK', how: 'price' });
+  });
+
   ok('классы акций: ряды для загрузки и ключ слоя минимумов', () => {
     assert.deepEqual(classFetchTickers(row(1726173, 'BH', 'Class B common stock', 364.23), ref), ['BH-A', 'BH']);
     assert.deepEqual(classFetchTickers(row(1326801, 'META', 'Common', 250), ref), []);

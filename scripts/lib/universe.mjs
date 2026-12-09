@@ -176,9 +176,10 @@ export function resolveTicker(row, ref) {
 // справочника; листинги, которые называет сама форма; листинг-«сосед» первого с буквой класса из названия бумаги (Class B у GEF —
 // GEF-B, Class C у LILA — LILAK: у компаний Liberty серия C — буква K); тикеры формы вне нынешних листингов, если реестр символов
 // подтверждает, что на дату сделки это тот же инструмент, что и сейчас (LSXMK: класс ушёл в другую компанию, ряд остался). Прочие
-// листинги (привилегированные, облигации, юниты эмитента) кандидатами не становятся. Выбор: ряд, чьё закрытие дня сделки явно ближе
-// к цене формы; иначе — кандидат с буквой класса из названия (Under Armour пишет «UA» и у класса A — это UAA; Fox пишет «FOX» у
-// класса A — это FOXA); иначе — нынешний листинг, который называет форма, если он один; иначе — справочник.
+// листинги (привилегированные, облигации, юниты эмитента) кандидатами не становятся. Выбор: буква класса из названия бумаги однозначно
+// указывает кандидата и его закрытие не дальше CLASS_PX_MAX от цены формы (или ряда у него нет) — он (Under Armour пишет «UA» и у
+// класса A — это UAA, даже когда UA на краю порога ближе по цене; «Class B» у Lennar — LEN-B); иначе — ряд, чьё закрытие дня сделки
+// явно ближе к цене формы; иначе — нынешний листинг, который называет форма, если он один; иначе — справочник.
 export const CLASS_PX_MAX = 0.10;     // ближайший кандидат — не дальше 10% от цены формы
 export const CLASS_PX_GAP = 0.02;     // второй дальше ближайшего вдвое и ещё на 2 п.п.: Z 20,20 и ZG 20,84 при цене формы 20,00 — Z
 export const CLASS_PX_SOLO = 0.05;    // цена есть у одного кандидата: он — если не дальше 5%
@@ -266,17 +267,21 @@ export function resolveClass(row, ref, closeAt, { ranges = null, nonCommon = nul
   }
   priced.sort((a, b) => a.d - b.d);
   const [p1, p2] = priced;
-  if (p1 && (p2 ? p1.d <= CLASS_PX_MAX && p2.d >= 2 * p1.d + CLASS_PX_GAP : p1.d <= CLASS_PX_SOLO)) return { T: p1.t, how: 'price' };
+  const byPrice = p1 && (p2 ? p1.d <= CLASS_PX_MAX && p2.d >= 2 * p1.d + CLASS_PX_GAP : p1.d <= CLASS_PX_SOLO) ? p1.t : null;
   // буква класса и тикер формы не выбирают ряд, чья цена явно не сходится с ценой формы: «Series C Liberty SiriusXM» при кандидатах
   // FWONA и FWONK — это не FWONK (Formula One серии C), а другой бизнес
   const dOf = new Map(priced.map(p => [p.t, p.d]));
   const plausible = t => !dOf.has(t) || dOf.get(t) <= CLASS_PX_MAX;
+  // Однозначная буква класса — раньше цены (ревью #36, п. 1): Under Armour 14.05.2026 — «UA», «Class A», цена формы 4,97 при UAA 5,11
+  // и UA 4,99; по цене на краю порога выходил UA. Ряда у кандидата буквы нет («Class B» у Lennar, ряда LEN-B ещё нет) — тоже он, а не
+  // единственный ряд с ценой. how — 'price', когда цена выбрала бы того же кандидата.
   const x = classLetter(row.sec);
   if (x) {
     const suf = suffixLetters(cands);
     const fit = cands.filter(t => letterFits(suf.get(t), x));
-    if (fit.length === 1 && plausible(fit[0])) return { T: fit[0], how: 'title' };
+    if (fit.length === 1 && plausible(fit[0])) return { T: fit[0], how: fit[0] === byPrice ? 'price' : 'title' };
   }
+  if (byPrice) return { T: byPrice, how: 'price' };
   const listings = new Map(classListings(ref.get(row.cik)).map(t => [bare(t), t]));
   const named = [...new Set(formTokens(row.t).map(x => listings.get(bare(x))).filter(Boolean))];
   if (named.length === 1 && plausible(named[0])) return { T: named[0], how: 'form' };
