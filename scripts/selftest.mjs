@@ -1975,6 +1975,125 @@ await okAsync('воркер котировок: открытие дня идёт
     assert.equal(b2.quotes.AAA.p, 10.5);
   } finally { globalThis.caches = realCaches; globalThis.fetch = realFetch; }
 });
+// ---------- живые цены: открытие дня только подтверждённое графиком воркера (правка 11.12.2026, web/liveopen.js) ----------
+await okAsync('живые цены (11.12.2026): v7 со вчерашним открытием — «—»; график с сегодняшним баром — верный «к IWM»; бумага без графика — «—», без падения', async () => {
+  const worker = (await import(pathToFileURL(join(ROOT, 'worker', 'index.js')).href)).default;
+  const L = await import(pathToFileURL(join(ROOT, 'web', 'liveopen.js')).href);
+  const store = new Map();
+  const realCaches = globalThis.caches, realFetch = globalThis.fetch;
+  globalThis.caches = { default: {
+    match: async k => store.has(k) ? store.get(k).clone() : undefined,
+    put: async (k, r) => { store.set(k, r); },
+  } };
+  // 11.12.2026, 09:56 ET: сессия с 09:30 ET (14:30 UTC)
+  const SESSION = Date.parse('2026-12-11T14:30:00Z') / 1000, NOW = SESSION + 26 * 60, D1 = '2026-12-11';
+  // v7 в первые минуты сессии: цена и время сегодняшние, открытие — вчерашнее (10.12: SKYD 6,50, MELI 1 437,73, UTI 21,17, IWM 269,73)
+  const v7 = { SKYD: [7.2, 6.5], MELI: [1468, 1437.73], UTI: [22.4, 21.17], IWM: [264.5, 269.73] };
+  // настоящие открытия 11.12: SKYD 6,97, MELI 1 443,77, IWM 263,87; у UTI графика нет
+  const opensToday = { SKYD: 6.97, MELI: 1443.77, IWM: 263.87 };
+  let barToday = false;                               // дневной бар графика ещё вчерашний (первые секунды сессии)
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.startsWith('https://fc.yahoo.com')) return new Response('', { status: 404, headers: { 'set-cookie': 'A3=cookie; Path=/' } });
+    if (u.includes('getcrumb')) return new Response('crumb123');
+    if (u.includes('/v7/finance/quote')) return new Response(JSON.stringify({ quoteResponse: { result: Object.entries(v7).map(([symbol, [p, o]]) =>
+      ({ symbol, regularMarketPrice: p, regularMarketOpen: o, regularMarketTime: NOW, marketState: 'REGULAR', regularMarketPreviousClose: o })) } }));
+    const m = /\/v8\/finance\/chart\/([A-Z]+)/.exec(u);
+    if (m && opensToday[m[1]]) return new Response(JSON.stringify({ chart: { result: [{
+      meta: { symbol: m[1], regularMarketPrice: v7[m[1]][0], regularMarketTime: NOW, marketState: 'REGULAR', chartPreviousClose: v7[m[1]][1], currentTradingPeriod: { regular: { start: SESSION } } },
+      timestamp: [barToday ? SESSION : SESSION - 86400], indicators: { quote: [{ open: [barToday ? opensToday[m[1]] : v7[m[1]][1]] }] } }] } }));
+    return new Response('{}', { status: 404 });
+  };
+  const ask = async qs => {
+    const pending = [];
+    const res = await worker.fetch(new Request('https://radar840-quotes.financehub.workers.dev/quotes?' + qs, { headers: { Origin: 'https://ml371kl.github.io' } }), {}, { waitUntil: p => pending.push(p) });
+    await Promise.all(pending);
+    return res.json();
+  };
+  const F = { esc: s => String(s ?? ''), cls: v => (v === null || v === undefined ? '' : v > 0 ? 'pos' : v < 0 ? 'neg' : ''),
+    fmtPrice: v => v.toFixed(2), fmtPct: (v, d) => (v === null || v === undefined || !Number.isFinite(v) ? '—' : (v > 0 ? '+' : '') + (v * 100).toFixed(d) + '%') };
+  const dashes = html => (html.match(/>—</g) ?? []).length;
+  try {
+    const opens = L.openStore(null, D1), syms = ['SKYD', 'MELI', 'UTI', 'IWM'];
+    // 1) обычный опрос (v7): открытие вчерашнее — не подтверждено; открытие, изменение и «к IWM» — «—», цена «сейчас» видна
+    const live = await ask('symbols=' + syms.join(','));
+    assert.equal(live.src, 'quote'); assert.equal(live.quotes.SKYD.o, 6.5, 'v7 отдаёт вчерашнее открытие');
+    assert.deepEqual(L.confirmOpens(opens, live, D1), [], 'путь v7 открытие не подтверждает');
+    const sk0 = L.liveQuote(live, opens, 'SKYD', D1), iwm0 = L.liveQuote(live, opens, 'IWM', D1);
+    assert.equal(sk0.o, null); assert.equal(sk0.v7o, 6.5); assert.equal(iwm0.o, null);
+    const c0 = L.liveCells(sk0, iwm0, F);
+    assert.equal(dashes(c0), 3, c0);
+    assert.match(c0, /title="открытие ещё не подтверждено"/); assert.match(c0, />7\.20</, 'цена «сейчас» видна');
+    assert.ok(!/%/.test(c0), 'ни изменения, ни «к IWM» от вчерашнего открытия (было бы +12,7%)');
+    // 2) график, пока дневной бар вчерашний: воркер открытия не отдаёт — по-прежнему «—»
+    assert.deepEqual(L.pendingOpens(opens, syms), syms);
+    const ch0 = await ask('symbols=' + L.pendingOpens(opens, syms).join(',') + '&src=chart');
+    assert.equal(ch0.src, 'chart'); assert.equal(ch0.quotes.SKYD.o, null);
+    assert.deepEqual(L.confirmOpens(opens, ch0, D1), []);
+    // 3) график с сегодняшним баром: открытия подтверждены, «к IWM» верный — SKYD +3,30% минус IWM +0,24% = +3,06%
+    barToday = true; store.clear();
+    const ch1 = await ask('symbols=' + L.pendingOpens(opens, syms).join(',') + '&src=chart');
+    assert.deepEqual(L.confirmOpens(opens, ch1, D1).sort(), ['IWM', 'MELI', 'SKYD']);
+    const sk1 = L.liveQuote(live, opens, 'SKYD', D1), iwm1 = L.liveQuote(live, opens, 'IWM', D1);
+    assert.equal(sk1.o, 6.97, 'берётся подтверждённое открытие, а не v7');
+    assert.equal(sk1.mismatch, true, 'v7 6,50 против подтверждённого 6,97 — расхождение больше 0,5%');
+    const c1 = L.liveCells(sk1, iwm1, F);
+    assert.match(c1, />6\.97</); assert.match(c1, />\+3\.30%</);
+    assert.match(c1, /title="От открытия \+3\.30%, IWM \+0\.24%">\+3\.06%</, c1);
+    assert.match(L.liveCells(L.liveQuote(live, opens, 'MELI', D1), iwm1, F), />\+1\.44%</, 'MELI: +1,68% − 0,24%, а не «+5%»');
+    // 4) бумага без графика (UTI): «—», ничего не падает; дальше график спрашивается только по ней, ответ без котировок — не подтверждение
+    const ut = L.liveQuote(live, opens, 'UTI', D1);
+    assert.equal(ut.o, null); assert.equal(dashes(L.liveCells(ut, iwm1, F)), 3);
+    assert.deepEqual(L.pendingOpens(opens, syms), ['UTI']);
+    const ch2 = await ask('symbols=UTI&src=chart');
+    assert.equal(ch2.quotes, undefined, 'у UTI графика нет — воркер отвечает ошибкой');
+    assert.deepEqual(L.confirmOpens(opens, ch2, D1), []);
+    // 5) открытие IWM не подтверждено: изменение бумаги видно, «к IWM» — «—» с подсказкой
+    const part = L.openStore(null, D1); part.o.SKYD = 6.97;
+    const c2 = L.liveCells(L.liveQuote(live, part, 'SKYD', D1), L.liveQuote(live, part, 'IWM', D1), F);
+    assert.match(c2, />\+3\.30%</); assert.match(c2, /title="IWM: открытие ещё не подтверждено">—</);
+  } finally { globalThis.caches = realCaches; globalThis.fetch = realFetch; }
+});
+await okAsync('живые цены: хранилище открытий на сессию, частота графика, снимок прошлой сессии и торги не идут', async () => {
+  const L = await import(pathToFileURL(join(ROOT, 'web', 'liveopen.js')).href);
+  const S = Date.parse('2026-12-11T14:30:00Z') / 1000, D1 = '2026-12-11';
+  const st = L.openStore(null, D1);
+  assert.equal(L.openStore(st, D1), st, 'та же сессия — то же хранилище');
+  assert.deepEqual(L.openStore(st, '2026-12-14'), { d1: '2026-12-14', o: {}, warned: {} }, 'новая сессия — пустое');
+  // снимок прошлой сессии из кэша воркера (время котировки — 10.12) открытие 11.12 не подтверждает
+  assert.deepEqual(L.confirmOpens(st, { src: 'chart', quotes: { SKYD: { p: 6.6, t: S - 86400 + 600, st: 'REGULAR', o: 6.5 } } }, D1), []);
+  // подтверждённое не перезаписывается
+  assert.deepEqual(L.confirmOpens(st, { src: 'chart', quotes: { SKYD: { p: 7.2, t: S + 60, st: 'REGULAR', o: 6.97 }, BAD: { p: 1, t: S + 60, o: 0 } } }, D1), ['SKYD']);
+  assert.deepEqual(L.confirmOpens(st, { src: 'chart', quotes: { SKYD: { p: 7.2, t: S + 120, st: 'REGULAR', o: 7.1 } } }, D1), []);
+  assert.equal(st.o.SKYD, 6.97);
+  assert.deepEqual(L.pendingOpens(st, ['SKYD', 'BRK.B', 'BRK.B']), ['BRK-B'], 'тикеры — в виде воркера, без повторов');
+  // не чаще раза в минуту
+  assert.equal(L.chartDue(0, 1e12), true); assert.equal(L.chartDue(1e12, 1e12 + 59999), false); assert.equal(L.chartDue(1e12, 1e12 + 60000), true);
+  // торги не идут или котировка другого дня — живой цены нет
+  const live = { quotes: { SKYD: { p: 7.2, t: S - 3600, st: 'PRE', o: 6.5 }, MELI: { p: 1468, t: S - 86400, st: 'REGULAR', o: 1437 } } };
+  assert.equal(L.liveQuote(live, st, 'SKYD', D1), null); assert.equal(L.liveQuote(live, st, 'MELI', D1), null);
+  assert.equal(L.liveQuote(null, st, 'SKYD', D1), null); assert.equal(L.liveQuote({ quotes: {} }, null, 'X', D1), null);
+  // расхождение v7 с подтверждённым: до 0,5% — не предупреждение
+  const q = o => L.liveQuote({ quotes: { SKYD: { p: 7.2, t: S + 600, st: 'REGULAR', o } } }, st, 'SKYD', D1);
+  assert.equal(q(6.99).mismatch, false); assert.equal(q(7.01).mismatch, true); assert.equal(q(null).mismatch, false);
+  assert.equal(L.OPEN_MISMATCH, 0.005); assert.equal(L.OPEN_CHART_EVERY_MS, 60000);
+});
+ok('живые цены: страница берёт открытие только из web/liveopen.js, график спрашивает по неподтверждённым, раз в минуту и у видимой вкладки', () => {
+  const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  assert.match(app, /import \{ liveQuote, liveCells, confirmOpens, pendingOpens, chartDue, openStore, nyDate, ySym \} from '\.\/liveopen\.js';/);
+  assert.match(app, /function liveOf\(sym, d1\) \{\s+return liveQuote\(state\.live, state\.opens, sym, d1\);\s+\}/);
+  assert.match(app, /const result = liveOn \? liveCells\(liveOf\(x\.t, d1\), bq, \{ esc, cls, fmtPrice, fmtPct \}\)/);
+  assert.ok(!/lq\.o|bq\.p \/ bq\.o/.test(app), 'открытие v7 в расчёт изменения больше не идёт');
+  const po = app.slice(app.indexOf('async function pollOpens'), app.indexOf('function warnOpenMismatch'));
+  assert.match(po, /const need = pendingOpens\(state\.opens, syms\);/);
+  assert.match(po, /document\.visibilityState !== 'visible'/);
+  assert.match(po, /if \(!chartDue\(state\.openAt, Date\.now\(\)\)\) return false;/);
+  assert.match(po, /\$\{QUOTES_URL\}\?symbols=\$\{encodeURIComponent\(need\.join\(','\)\)\}&src=chart/);
+  assert.match(app, /confirmOpens\(state\.opens, body, d1\);/, 'обычный ответ, переведённый воркером на график, тоже подтверждает');
+  assert.match(app, /if \(state\.live && await pollOpens\(d1, syms\) && onMorning\(\)\) renderDay\(\);/);
+  // модуль страницы ничего не импортирует: в браузере нет node:fs
+  assert.ok(!/^\s*import\s/m.test(readFileSync(join(ROOT, 'web', 'liveopen.js'), 'utf8')));
+});
 await okAsync('воркер: журнал вечерней схемы в R2 — приём по токену, чтение без него, защита от порчи', async () => {
   const worker = (await import(pathToFileURL(join(ROOT, 'worker', 'index.js')).href)).default;
   const objs = new Map();

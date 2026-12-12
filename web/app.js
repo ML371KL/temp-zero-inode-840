@@ -3,6 +3,7 @@ import { PriceChart, fmtPrice, fmtInt, fmtMoney, fmtPct, fmtDate } from './chart
 import { staleState } from './stale.js';
 import { pickBotSplit, botBlockHtml, botCheckLine } from './botsplit.js';
 import { nextMarketDay, mocCutoffEt } from './calendar.js';
+import { liveQuote, liveCells, confirmOpens, pendingOpens, chartDue, openStore, nyDate, ySym } from './liveopen.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -293,25 +294,51 @@ const sgnMoney = v => {
 const QUOTES_BASE = 'https://radar840-quotes.financehub.workers.dev';
 const QUOTES_URL = QUOTES_BASE + '/quotes';
 const LIVE_PERIOD_MS = 30000;
-const ySym = t => String(t).replace(/[./]/g, '-');   // BRK.B -> BRK-B, как в сборке
 let liveTimer = null;
 state.live = null;                                    // последний ответ воркера, null — живого слоя нет
+state.opens = null;                                   // подтверждённые открытия сессии D+1 (web/liveopen.js, openStore)
+state.openAt = 0;                                     // когда последний раз спрашивали график ради открытий
 const onMorning = () => { const h = location.hash; return h === '' || h.startsWith('#morning') || h.startsWith('#screener'); };
-// Дата котировки по Нью-Йорку: цена принадлежит своей сессии, а не местному дню
-const nyDate = sec => new Date(sec * 1000).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
 // Ожидаемый D+1 — следующий торговый день биржи после подачи (nextMarketDay, web/calendar.js): с праздниками NYSE. До 27.11.2026
 // здесь брался следующий будний день, и после праздника (список за ср 25.11 → чт 26.11, День благодарения) живой слой ждал
 // котировок за праздник и не включался в настоящий D+1 (пт 27.11). Разовые закрытия биржи календарь не знает — в такой день слой
 // просто не включится.
 // Выбранный день, торги D+1 которого ещё не закрыты в снимке: только по нему идёт опрос
 const liveDay = () => { const d = state.morning?.days.find(x => x.date === mDay); return d && !d.done && d.rows.length ? d : null; };
-// Котировка годится, только если она за сегодняшнюю сессию D+1 и идут торги (или уже закрылись):
-// до начала сессии v7 отдаёт открытие и время прошлого дня, и «изменение от открытия» было бы чужим.
+// Котировка годится, только если она за сегодняшнюю сессию D+1 и идут торги (или уже закрылись). Открытие — только подтверждённое
+// путём графика (web/liveopen.js): v7 в первые минуты сессии отдаёт вчерашнее открытие при сегодняшних времени и состоянии торгов
+// (11.12.2026 — SKYD «+10% к IWM» при настоящих +2,5%). Без подтверждения o === null, и ячейки показывают «—».
 function liveOf(sym, d1) {
-  const x = state.live?.quotes?.[ySym(sym)];
-  if (!x || typeof x.p !== 'number' || typeof x.o !== 'number' || !(x.o > 0)) return null;
-  if (x.st !== 'REGULAR' && x.st !== 'POST') return null;
-  return x.t && nyDate(x.t) === d1 ? x : null;
+  return liveQuote(state.live, state.opens, sym, d1);
+}
+// Открытия сессии D+1 — путём графика воркера (/quotes?src=chart): только по тикерам без подтверждённого открытия, одним запросом,
+// не чаще раза в минуту и только у видимой вкладки; пока торги D+1 не начались (котировок сессии нет), график не спрашивается, после
+// подтверждения тикер больше не спрашивается. Возвращает true, если подтвердилось новое открытие.
+async function pollOpens(d1, syms) {
+  state.opens = openStore(state.opens, d1);
+  const need = pendingOpens(state.opens, syms);
+  if (!need.length || document.visibilityState !== 'visible') return false;
+  if (!need.some(s => liveQuote(state.live, null, s, d1))) return false;
+  if (!chartDue(state.openAt, Date.now())) return false;
+  state.openAt = Date.now();
+  try {
+    const res = await fetch(`${QUOTES_URL}?symbols=${encodeURIComponent(need.join(','))}&src=chart`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return confirmOpens(state.opens, await res.json(), d1).length > 0;
+  } catch (error) {
+    // Тихо: без подтверждения открытие, изменение и «к IWM» остаются «—», следующая попытка — через минуту
+    console.warn('[live] открытия по графику недоступны:', error?.message || error);
+    return false;
+  }
+}
+// Открытие v7 дальше 0,5% от подтверждённого — берётся подтверждённое, в консоль — одно предупреждение на тикер за сессию
+function warnOpenMismatch(d1, syms) {
+  for (const s of syms) {
+    const q = liveOf(s, d1);
+    if (!q?.mismatch || state.opens.warned[q.sym]) continue;
+    state.opens.warned[q.sym] = true;
+    console.warn(`[live] ${q.sym}: открытие v7 ${q.v7o} расходится с подтверждённым ${q.o} больше чем на 0,5% — берётся подтверждённое`);
+  }
 }
 const MARKET_STATE = { REGULAR: 'торги идут', POST: 'торги закрыты' };
 
@@ -324,18 +351,23 @@ async function pollLive({ force = false } = {}) {
   if (!day) { if (state.live) { state.live = null; renderDay(); } return; }
   // Спрашиваем весь список выбранного дня и IWM для сравнения: один запрос, предел воркера — 50 тикеров
   const syms = [...new Set([...day.rows.map(r => r.t), 'IWM'])].slice(0, 50);
+  const d1 = nextMarketDay(day.date);
+  state.opens = openStore(state.opens, d1);
   try {
     const res = await fetch(`${QUOTES_URL}?symbols=${encodeURIComponent(syms.join(','))}`);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const body = await res.json();
     if (!body?.quotes) throw new Error('пустой ответ');
     state.live = body;
+    confirmOpens(state.opens, body, d1);       // ответ, который воркер сам перевёл на график, тоже несёт подтверждённые открытия
   } catch (error) {
     // Тихо: снимок остаётся на месте. Единственный след — столбцы живых цен не появляются.
     state.live = null;
     console.warn('[live] котировки недоступны:', error?.message || error);
   }
   if (onMorning()) renderDay();
+  if (state.live && await pollOpens(d1, syms) && onMorning()) renderDay();
+  if (state.live) warnOpenMismatch(d1, syms);
 }
 function startLive() {
   if (liveTimer) return;
@@ -545,20 +577,15 @@ function dayTable(rows, { past, liveOn, d1, bq }) {
     <th class="num c-dv" title="Медиана дневного долларового оборота бумаги за 20 торговых дней, последний из которых — день подачи">Оборот</th>
     <th class="c-ses" title="Когда форма принята на EDGAR (время по Нью-Йорку): после закрытия — с 16:00. Ночью форм принимается больше всего (61%), и у них день D+1 сильнее: +0.34% против +0.21% у принятых в торги">Приём</th>
     <th class="c-marks">Пометки</th>${cols ? `<th class="num c-open" title="Цена открытия следующего торгового дня — вход">Открытие</th>
-    <th class="num c-close" title="${liveOn ? 'Текущая цена и изменение от открытия; обновляется каждые 30 секунд, пока вкладка открыта' : 'Цена закрытия того же дня — выход'}">${liveOn ? 'Сейчас' : 'Закрытие'}</th>
+    <th class="num c-close" title="${liveOn ? 'Текущая цена и изменение от открытия; обновляется каждые 30 секунд, пока вкладка открыта. Открытие — подтверждённое графиком Yahoo: в первые минуты сессии, пока его нет, — «—»' : 'Цена закрытия того же дня — выход'}">${liveOn ? 'Сейчас' : 'Закрытие'}</th>
     <th class="num" title="${liveOn ? 'Изменение от открытия минус изменение IWM от открытия' : 'Доходность открытие → закрытие минус доходность IWM за тот же день'}">К IWM</th>` : ''}</tr>`;
   return th + rows.map(x => {
     const who = x.nWho > 1 ? `${esc(trunc(x.who[0], 20))} <span class="sub2-inline">и ещё ${x.nWho - 1}</span>` : esc(trunc(x.who[0] ?? '—', 24));
     const marks = (x.tags ?? []).map(t => MTAG[t] ? `<span class="pill ${MTAG[t][1]}" title="${esc(MTAG[t][2])}">${esc(MTAG[t][0])}</span>` : '').join(' ')
       + (x.fpi ? ` <span class="pill gray" title="${esc(FPI_HINT)}">иностр.</span>` : '');
-    // Сделка пропущена — причина в подсказке; открытие и закрытие у такой строки пусты
-    const lq = liveOn ? liveOf(x.t, d1) : null;
-    const lchg = lq ? lq.p / lq.o - 1 : null;
-    const lex = lq && bq ? lchg - (bq.p / bq.o - 1) : null;
-    const result = liveOn ? (lq
-      ? `<td class="num c-open">${fmtPrice(lq.o)}</td><td class="num c-close">${fmtPrice(lq.p)}<span class="sub2 ${cls(lchg)}">${fmtPct(lchg, 2)}</span></td>`
-        + `<td class="num ${cls(lex)}" title="${esc(lex === null ? 'IWM сейчас недоступен' : `От открытия ${fmtPct(lchg, 2)}, IWM ${fmtPct(bq.p / bq.o - 1, 2)}`)}">${fmtPct(lex, 2)}</td>`
-      : `<td class="num c-open muted">—</td><td class="num c-close muted">—</td><td class="num muted" title="Живой цены по этой бумаге сейчас нет">—</td>`)
+    // Живые ячейки — web/liveopen.js (liveCells): открытие только подтверждённое, до него «—». Сделка пропущена — причина в
+    // подсказке; открытие и закрытие у такой строки пусты
+    const result = liveOn ? liveCells(liveOf(x.t, d1), bq, { esc, cls, fmtPrice, fmtPct })
     : !past ? '' : x.skip
       ? `<td class="num c-open muted">—</td><td class="num c-close muted">—</td>`
         + `<td class="num muted" title="${esc(SKIP[x.skip] ?? x.skip)}">пропуск</td>`
