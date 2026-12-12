@@ -379,7 +379,8 @@ function fullIndexOf(iso, retries) {
 }
 
 // Дневной индекс. Порядок: index.ГГГГММДД.json → form.ГГГГММДД.idx → квартальный full-index (запасной, только с fullFallback: его передаёт
-// сборка GitHub для прошедших дней — ночная сборка на сервере квартальные файлы не качает, её ждёт список). entries === null — дня нет ни
+// сборка GitHub для прошедших дней и ночная сборка сервера, когда дневных файлов нет, а квартальный файл уже обновлён за день —
+// vps/morning-build.mjs, fullIndexFresh). entries === null — дня нет ни
 // в одном (праздник или ещё не вышел: SEC отвечает 403 хранилища). Сбой сети, 5xx и лимит SEC после повторов — исключение: «индекса нет» и
 // «не достучались» — разные вещи. source — 'json' | 'idx' | 'full'.
 // Первым спрашивается .json: .idx SEC больше не выкладывает, и его сбой не должен скрывать живой .json; .idx — для дней до 07.12.2026
@@ -582,14 +583,23 @@ export async function fetchFiling(path, { retries = 4 } = {}) {
 export async function fetchTickerRef() {
   const { body } = await politeFetch('https://www.sec.gov/files/company_tickers_exchange.json', { as: 'text' });
   if (!body) throw new Error('company_tickers_exchange.json недоступен');
-  const j = JSON.parse(body);
+  return parseTickerRef(JSON.parse(body));
+}
+
+// company_tickers_exchange.json → Map(cik → { ticker, exchange, name, all? }). ticker и exchange — первый листинг CIK (основной класс:
+// так справочник жил до 12.2026, на нём стоят переименования и площадка эмитента). all — все листинги [[тикер, биржа]…] в порядке
+// файла, только у эмитентов, у которых их больше одного: по ним выбирается класс строки (universe.mjs, resolveClass; задание
+// 09.12.2026, Б1). Остальные записи — без all: файл справочника растёт на сотни записей, а не вдвое.
+export function parseTickerRef(j) {
   const iCik = j.fields.indexOf('cik'), iT = j.fields.indexOf('ticker'),
     iEx = j.fields.indexOf('exchange'), iName = j.fields.indexOf('name');
   const byCik = new Map();
   for (const row of j.data) {
     const cik = row[iCik];
+    const cur = byCik.get(cik);
     // Первый листинг CIK — основной класс акций
-    if (!byCik.has(cik)) byCik.set(cik, { ticker: row[iT], exchange: row[iEx], name: row[iName] });
+    if (!cur) { byCik.set(cik, { ticker: row[iT], exchange: row[iEx], name: row[iName] }); continue; }
+    (cur.all ??= [[cur.ticker, cur.exchange]]).push([row[iT], row[iEx]]);
   }
   return byCik;
 }

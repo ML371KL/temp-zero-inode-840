@@ -14,7 +14,8 @@
 // скорректированными на сплиты, поэтому раскручиваем их назад через nominalFactor().
 // Использование: node scripts/lows.mjs [--data data] [--time-budget-min N]
 import { readJson, isoToday } from './lib/util.mjs';
-import { loadAllTrades } from './lib/universe.mjs';
+import { loadAllTrades, loadTickerRef, classFetchTickers } from './lib/universe.mjs';
+import { loadSymbolRanges } from './lib/symbols.mjs';
 import { nominalFactor } from './lib/prices.mjs';
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -43,12 +44,18 @@ console.log(`[lows] в слое уже ${lines.length} строк`);
 
 const cut = new Date(Date.now() - LOOKBACK_DAYS * 86400000).toISOString().slice(0, 10);
 const { trades } = loadAllTrades(DATA);
+// Ключ слоя — тикер формы; у эмитента с несколькими листингами гейт берёт минимум ряда строки (compute.mjs, lowsTicker; задание
+// 09.12.2026, Б1), поэтому добираются и минимумы всех его обыкновенных листингов
+const ref = loadTickerRef(DATA);
+const ranges = loadSymbolRanges(DATA);
 const need = new Map();     // ticker -> Set(date)
 for (const r of trades) {
   if (r.code !== 'P' || !r.t) continue;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(r.tdate ?? '') || r.tdate < cut) continue;
-  if (have.has(`${r.t},${r.tdate}`)) continue;
-  (need.get(r.t) ?? need.set(r.t, new Set()).get(r.t)).add(r.tdate);
+  for (const t of [r.t, ...classFetchTickers(r, ref, ranges)]) {
+    if (have.has(`${t},${r.tdate}`)) continue;
+    (need.get(t) ?? need.set(t, new Set()).get(t)).add(r.tdate);
+  }
 }
 console.log(`[lows] не хватает: ${need.size} тикеров, ${[...need.values()].reduce((s, x) => s + x.size, 0)} дат`);
 if (!need.size) { console.log('[lows] нечего добирать'); process.exit(0); }

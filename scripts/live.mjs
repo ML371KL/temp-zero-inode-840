@@ -36,7 +36,8 @@ const today = argVal('--today', isoToday());   // --today — только дл�
 // только ежедневная сборка GitHub: ночная сборка на сервере полные индексы не качает (её ждёт список), а дни подачи дописывают обе.
 const FPI_FILL = args.includes('--fpi-fill');
 // Запасной источник дневного индекса — квартальный full-index (lib/edgar.mjs, fetchDayIndex): с 08.12.2026 SEC закрыла дневные файлы
-// (403), а квартальный индекс обновляет каждую ночь. Флаг передаёт только сборка GitHub (daily.yml, backfill.yml); спрашивается он только
+// (403), а квартальный индекс обновляет каждую ночь. Флаг передаёт сборка GitHub (daily.yml, backfill.yml) и ночная сборка сервера — только когда
+// дневных файлов за день нет, а квартальный файл уже обновлён за него (vps/morning-build.mjs, fullIndexFresh); спрашивается он только
 // для прошедших рабочих дней SEC (день < сегодня по UTC и SEC по календарю работала): у сегодняшнего дня строк в нём ещё нет, а у
 // праздника их нет вовсе — сбой загрузки квартального файла не должен останавливать проход на настоящем празднике.
 const FULL_FALLBACK = args.includes('--full-index-fallback');
@@ -309,12 +310,17 @@ async function collectDay(d, { entries, fpi, source, bad = 0 }) {
 // дни после него не трогаются; дни, пройденные в этом прогоне, не спрашиваются.
 const REDO_HOLIDAY_DAYS = Number(argVal('--redo-holiday-days', '21'));
 const EMPTY_JSON = 'индекс JSON без единой формы 4';
+// Будний по календарю SEC день, за который индекса нет нигде, тоже становится «праздником» (проход не встаёт), но не молча (ревью #35, Т1 и
+// Н5-1): в покрытии — ошибка, в журнале — предупреждение (::warning:: виден в сводке GitHub); перечитка спрашивает такой день, пока он в окне
+const NO_INDEX_WORKDAY = 'индекса нет, а SEC по календарю работала';
 const doneThisRun = new Set();
 const redoable = c => c?.status === 'holiday' || (c?.indexed === 0 && c?.error === EMPTY_JSON);
 async function redoFalseHolidays() {
   const since = addDaysIso(today, -REDO_HOLIDAY_DAYS);
-  // Настоящие праздники SEC по календарю (lib/calendar.mjs) не спрашиваются: индекса у них не бывает
-  const cands = Object.keys(coverage).filter(d => redoable(coverage[d]) && !isWeekend(d) && !isSecClosed(d) && d >= since && d >= from && d < day && !doneThisRun.has(d)).sort();
+  // Праздники SEC по календарю (lib/calendar.mjs) спрашиваются тоже, но только дневными файлами (idxOpts: квартальный файл — для рабочих
+  // дней): две пробы 403 хранилища за прогон. Если календарь ошибся и SEC в этот день работала, день вернётся, когда вернутся дневные
+  // файлы (ревью #35, Н5-4); квартальный файл ради настоящего праздника не качается
+  const cands = Object.keys(coverage).filter(d => redoable(coverage[d]) && !isWeekend(d) && d >= since && d >= from && d < day && !doneThisRun.has(d)).sort();
   for (const d of cands) {
     if (overBudget() || secBlocked) return;
     let r;
@@ -395,9 +401,11 @@ async function run() {
         console.log(`[live] ${day}: индекс ещё не опубликован — стоп`);
         break;
       }
-      coverage[day] = { status: 'holiday', at: nowIso() };
+      const secWorked = !isSecClosed(day);
+      coverage[day] = { status: 'holiday', at: nowIso(), ...(secWorked ? { error: NO_INDEX_WORKDAY } : {}) };
       doneThisRun.add(day);
-      console.log(`[live] ${day}: индекса нет, следующий рабочий день его уже не ждёт — праздник SEC`);
+      if (secWorked) console.log(`::warning::[live] ${day}: ${NO_INDEX_WORKDAY} — день помечен праздником с ошибкой в покрытии, перечитка спросит его снова`);
+      else console.log(`[live] ${day}: индекса нет, следующий рабочий день его уже не ждёт — праздник SEC`);
       lastCompleted = day; day = addDaysIso(day, 1);
       continue;
     }
