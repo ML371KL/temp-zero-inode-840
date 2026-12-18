@@ -295,12 +295,18 @@ async function fallbackD0(opts, ctx, got, syms, d0, where, { lowsNeed = new Set(
     filled.push(...t.filled);
     const lowsT = applyD0Lows(opts.data, d0, prev, t.lows, lowsNeed);
     if (lowsQ + lowsT) log(`${where}: минимум дня D0 из запасного источника записан у ${lowsQ + lowsT} бумаг (гейт «скидка к рынку»)`);
-  } catch (e) { log(`${where}: запасной бар D0 — сбой шага (${e.message}); бумаги без бара остаются «без цены»`); }
+  } catch (e) {
+    // сбой виден не только в журнале: отметка «собрано» получает d0FallbackError (повторное ревью 1, б)
+    ctx.d0FallbackError = `${where}: ${e.message}`;
+    log(`${where}: запасной бар D0 — сбой шага (${e.message}); бумаги без бара остаются «без цены»`);
+  }
   return filled;
 }
-// Слой 2: Tiingo. Бумагу, по которой решение уже есть (бар взят, Tiingo отказал, в список она не попадёт), второй раз за ночь не спрашиваем:
-// дневные цены у Tiingo готовы к 20:00 ET; в круге дозапроса переспрашиваются только сорвавшиеся (сеть, 5xx) и отложенные сверх лимита
-// вызова. Выключатель Tiingo (429, 401/403, сбои сети подряд, срок вызова — lib/d0fill.mjs) действует до конца ночи.
+// Слой 2: Tiingo. Бумагу, по которой решение уже есть (бар взят, Tiingo отказал, в список она не попадёт, она за лимитом вызова), второй
+// раз за ночь не спрашиваем: дневные цены у Tiingo готовы к 20:00 ET; в круге дозапроса переспрашиваются только сорвавшиеся (сеть, 5xx).
+// Бумаги сверх лимита вызова (ранг 21+) — решены на ночь: у сборки GitHub их тоже никто не спросит, а сервер, получивший бар, которого
+// у более поздней сборки GitHub нет, дал бы у бота красное (повторное ревью 1, а). Выключатель Tiingo (429, 401/403, сбои сети подряд,
+// срок вызова — lib/d0fill.mjs) действует до конца ночи.
 async function tiingoD0(opts, ctx, syms, d0, prev, where) {
   const none = { filled: [], lows: {} };
   const done = (ctx.tiingoDone ??= new Set());
@@ -309,7 +315,7 @@ async function tiingoD0(opts, ctx, syms, d0, prev, where) {
   const r = await fillD0FromTiingo(opts.data, ask, d0, prev, { token: opts.tiingoToken, base: opts.tiingoUrl,
     ...(opts.tiingoFetch ? { fetchImpl: opts.tiingoFetch, pauseMs: 0 } : {}), ...(opts.tiingoP ? { p: opts.tiingoP } : {}) });
   log(`${where}: ${d0FillNote(r, ask.length)}`);
-  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped)]) done.add(sym);
+  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped), ...r.deferred]) done.add(sym);
   if (r.off) { ctx.tiingoOff = r.off; log(`${where}: Tiingo до конца ночи не спрашиваю — ${r.off}`); }
   if (r.filled.length) ctx.d0Tiingo = [...new Set([...(ctx.d0Tiingo ?? []), ...r.filled])];
   return r;
@@ -721,6 +727,9 @@ export async function waitD0(opts, day, ctx, deadlineMs, { sleepFn = sleep, nowF
 // deps — для самотестов: срок и часы дозапроса бара D0 (у дня фикстуры, который в прошлом, срок иначе всегда истёк)
 export async function main(argv = process.argv.slice(2), env = process.env, deps = {}) {
   const opts = parseArgs(argv, env);
+  // самотесты: подставной Tiingo и его настройки (у боевого запуска deps пуст)
+  if (deps.tiingoFetch) opts.tiingoFetch = deps.tiingoFetch;
+  if (deps.tiingoP) opts.tiingoP = deps.tiingoP;
   mkdirSync(opts.state, { recursive: true });
   const nowMs = Date.now();
   const day = opts.date ?? nyWall(nowMs).slice(0, 10);
@@ -737,7 +746,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     if (r.ok) {
       const writeDone = () => {
         if (!opts.dry) writeJson(doneFile, { day, at: new Date().toISOString(), ...ctx.summary, ...(ctx.source === 'feed' ? { source: 'feed' } : {}), ...(ctx.d0Late?.length ? { d0Late: ctx.d0Late } : {}),
-          ...(ctx.d0Quote?.length ? { d0Quote: ctx.d0Quote } : {}), ...(ctx.d0Tiingo?.length ? { d0Tiingo: ctx.d0Tiingo } : {}) });
+          ...(ctx.d0Quote?.length ? { d0Quote: ctx.d0Quote } : {}), ...(ctx.d0Tiingo?.length ? { d0Tiingo: ctx.d0Tiingo } : {}),
+          ...(ctx.d0FallbackError ? { d0FallbackError: ctx.d0FallbackError } : {}) });
       };
       writeDone();
       // Дозапрос бара D0: список уже отправлен, отметка «собрано» стоит; бумаги без бара дня переспрашиваются до сборки GitHub
@@ -749,6 +759,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         try {
           await waitD0(opts, day, ctx, deps.d0DeadlineMs ?? Math.min(untilMs, githubBuildMs(day)), { onRebuilt: writeDone, ...(deps.sleepFn ? { sleepFn: deps.sleepFn } : {}), ...(deps.nowFn ? { nowFn: deps.nowFn } : {}) });
         } catch (e) { log('дозапрос бара D0 оборвался (список уже отправлен, в воркере он есть):', e.message); }
+        // сбой шага запасного бара в круге дозапроса без повторной отправки — отметка «собрано» тоже должна его знать
+        if (ctx.d0FallbackError) writeDone();
       }
       // Список по ленте доставлен, но индекс не вышел — это тоже тревога (dash-alert): сторожу и владельцу нужно знать, что не так с EDGAR
       if (ctx.source === 'feed') { log(`СОБРАНО ПО ЛЕНТЕ: ${ctx.feedWhy ?? 'индекс EDGAR за день не получен'} — список мог выйти неполным`); return 1; }

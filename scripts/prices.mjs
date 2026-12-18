@@ -275,7 +275,11 @@ if (MODE === 'daily' && !OPENS_ONLY) {
         if (lows) console.log(`[prices] минимум дня D0 из запасного источника записан у ${lows} бумаг (гейт «скидка к рынку»)`);
       }
     }
-  } catch (e) { console.log(`[prices] запасной бар D0: сбой шага (${e.message}) — бумаги без бара остаются «без цены»`); }
+  } catch (e) {
+    // аннотация GitHub Actions: сбой видно в сводке прогона, а не только в журнале шага (повторное ревью 1, б)
+    console.log(`::warning::Запасной бар D0: сбой шага (${String(e.message).replace(/[\r\n]+/g, ' ')}) — бумаги без бара остаются «без цены»`);
+    console.log(`[prices] запасной бар D0: сбой шага (${e.message}) — бумаги без бара остаются «без цены»`);
+  }
 }
 
 writeOpens(DATA, opens, today);

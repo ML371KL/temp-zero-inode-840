@@ -6021,8 +6021,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   // onAsk(sym, n) — вызывается при n-м запросе бумаги к источнику (часы теста можно сдвинуть: медленный ответ); botSplit — файл
   // сводки бота для блока bot
   // lateQuote(D) — мета котировки в ответе по LATE (regularMarketPrice/Time/Volume): ряд без бара D0, а котировка дня есть;
-  // lateFailUntil — первые столько запросов LATE воркер не отвечает (бумаги нет в ответе: сбой, как при лимите)
-  async function d0Fixture(name, { lateAt = 3, pages = null, failPutAt = [], conflictPutAt = [], onAsk = null, botSplit = null, lateQuote = null, lateFailUntil = 0 } = {}) {
+  // lateFailUntil — первые столько запросов LATE воркер не отвечает (бумаги нет в ответе: сбой, как при лимите); vanishAt — с какого
+  // запроса VANISH неизвестна источнику (Infinity — так и остаётся без бара D0)
+  async function d0Fixture(name, { lateAt = 3, pages = null, failPutAt = [], conflictPutAt = [], onAsk = null, botSplit = null, lateQuote = null, lateFailUntil = 0, vanishAt = 2 } = {}) {
     const base = join(ROOT, name), work = join(base, 'vps'), data = join(work, 'repo');
     rmSync(base, { recursive: true, force: true });
     const days = bizDays('2024-01-02', today), D = days.filter(d => d <= addDaysIso(today, -6)).at(-1), PD = days[days.indexOf(D) - 1];
@@ -6042,7 +6043,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       SPY: from => upTo(from)(flat(D)), IWM: from => upTo(from)(flat(D)), DAYA: from => upTo(from)(flat(D)),
       LATE: from => { const k = nth('LATE'); if (k <= lateFailUntil) return undefined; const c = upTo(from)(flat(k >= lateAt ? D : PD)); if (lateQuote) Object.assign(c.chart.result[0].meta, lateQuote(D)); return c; },
       THIN: from => upTo(from)(flat(nth('THIN') >= 2 ? D : PD, 5e4)),
-      VANISH: from => (nth('VANISH') >= 2 ? { chart: { result: [] } } : upTo(from)(flat(PD))),
+      VANISH: from => (nth('VANISH') >= vanishAt ? { chart: { result: [] } } : upTo(from)(flat(PD))),
       GONE: () => ({ chart: { result: [] } }),
     };
     const api = await fakeWorker({ charts, pages, failPutAt, conflictPutAt });
@@ -6175,6 +6176,37 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.ok(tg.calls.some(u => /\/LATE\//.test(u)), 'на последней попытке LATE спрошен у Tiingo');
       assert.ok(f.sent(0).days.find(d => d.date === f.D).rows.some(r => r.t === 'LATE' && r.main), 'LATE в списке');
       assert.deepEqual(ctx.d0Tiingo, ['LATE']);
+    } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  await okAsync('запасной бар D0, повторное ревью 1 (а): бумаги сверх лимита вызова решены на ночь — в кругах дозапроса сервер их не спрашивает (как и GitHub)', async () => {
+    // лимит вызова 1 вместо 20: в докачке кандидаты LATE и VANISH ($100 млн) и THIN ($5 млн) — спрошен LATE, остальные отложены
+    const f = await d0Fixture('.selftest-d0cap-1', { lateAt: Infinity, vanishAt: Infinity });
+    const tg = tiingoOf(f);
+    f.opts.tiingoToken = 'tt'; f.opts.tiingoFetch = tg.fetchImpl; f.opts.tiingoP = { ...D0FILL, maxSymbols: 1 };
+    try {
+      const { value: [ctx, w], lines } = await quiet(async () => {
+        const ctx = await firstBuild(f);
+        return [ctx, await mb.waitD0(f.opts, f.D, ctx, f.clock.at() + 5_000, f.clock)];
+      });
+      assert.deepEqual(tg.calls.map(u => /daily\/([^/]+)\//.exec(u)[1]), ['LATE'], 'за ночь к Tiingo — только LATE: ' + tg.calls.join(' '));
+      assert.ok(w.rounds >= 2 && w.left.includes('VANISH'), 'VANISH всю ночь без бара — и всё равно не спрошен');
+      assert.ok(lines.some(l => /докачка: бар D0 у Tiingo .*отложены 2 \(сверх лимита вызова\)/.test(l)), lines.join('\n'));
+      assert.deepEqual(ctx.d0Tiingo, ['LATE']);
+    } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  await okAsync('запасной бар D0, повторное ревью 1 (б): сбой шага — список уходит, отметка «собрано» получает d0FallbackError', async () => {
+    const f = await d0Fixture('.selftest-d0err-1', { lateAt: Infinity });
+    const tg = tiingoOf(f);
+    try {
+      const deps = { d0DeadlineMs: f.clock.at() + 3_000, sleepFn: f.clock.sleepFn, nowFn: f.clock.nowFn, tiingoFetch: tg.fetchImpl,
+        tiingoP: { ...D0FILL, get maxSymbols() { throw new Error('проба сбоя шага'); } } };
+      const { value: code, lines } = await quiet(() => morningMain(f.argv, { ...f.env, TIINGO_TOKEN: 'tt' }, deps));
+      assert.equal(code, 0, 'сбой шага сборку не роняет');
+      assert.ok(f.api.calls.morningPuts.length >= 1, 'список отправлен');
+      assert.match(readJson(join(f.work, 'done', `${f.D}.json`)).d0FallbackError ?? '', /проба сбоя шага/);
+      assert.ok(lines.some(l => /запасной бар D0 — сбой шага \(проба сбоя шага\)/.test(l)), lines.join('\n'));
     } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
   });
 
