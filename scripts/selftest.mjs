@@ -2711,7 +2711,7 @@ await okAsync('бар D0 у Tiingo: запрос по каждой бумаге 
     assert.equal(calls[0].auth, 'Token SEKRET-T'); assert.ok(!calls.some(c => c.url.includes('SEKRET')), 'токен не в адресе');
     assert.match(calls[0].url, /\/tiingo\/daily\/LIF\/prices\?startDate=2026-12-16&endDate=2026-12-17&format=json$/);
     assert.deepEqual(readPriceCache(dir, 'LIF').at(-1), [D, 10.4, 10.4, 7e5]);
-    assert.match(d0FillNote(r, 6), /у 6 бумаг\): взят у 2 \(LIF, XPRO\); не взят у 2 \(GONE: Tiingo: HTTP 404; NEWT: в кэше нет ряда — сверить не с чем\); сбой запроса у 1 \(DOWN\)/);
+    assert.match(d0FillNote(r, 6), /у 6 бумаг\): взят у 2 \(LIF 10\.4, XPRO 10\.4\); не взят у 2 \(GONE: Tiingo: HTTP 404; NEWT: в кэше нет ряда — сверить не с чем\); сбой запроса у 1 \(DOWN\)/);
     calls.length = 0;
     r = await fillD0FromTiingo(dir, ['DOWN'], D, PD, { token: '', fetchImpl, pauseMs: 0 });
     assert.deepEqual([calls.length, r.filled.length], [0, 0], 'без токена шага нет');

@@ -51,10 +51,10 @@ export function d0BarFromTiingo(rows, d0, cached, prevDay, p = D0FILL) {
 }
 
 // Бумаги syms без бара D0 -> запрос к Tiingo по каждой (окно prevDay..d0), проверка и дописывание бара в кэш копии данных.
-// -> { filled: [тикеры], rejected: { тикер: почему }, failed: { тикер: сбой запроса } }. Без токена — ничего не делает.
+// -> { filled: [тикеры], closes: { тикер: закрытие D0 }, rejected: { тикер: почему }, failed: { тикер: сбой запроса } }. Без токена — ничего не делает.
 export async function fillD0FromTiingo(dataDir, syms, d0, prevDay, { token, base = D0FILL.base, fetchImpl = fetch, pauseMs = D0FILL.pauseMs,
   sleep = ms => new Promise(r => setTimeout(r, ms)), p = D0FILL } = {}) {
-  const out = { filled: [], rejected: {}, failed: {} };
+  const out = { filled: [], closes: {}, rejected: {}, failed: {} };
   if (!token || !d0 || !prevDay || !syms?.length) return out;
   const list = [...new Set(syms)].slice(0, p.maxSymbols);
   for (let i = 0; i < list.length; i++) {
@@ -78,14 +78,15 @@ export async function fillD0FromTiingo(dataDir, syms, d0, prevDay, { token, base
     if (!v.bar) { out.rejected[sym] = v.why; continue; }
     writePriceCache(dataDir, sym, [...cached, v.bar]);
     out.filled.push(sym);
+    out.closes[sym] = v.bar[1];
   }
   return out;
 }
 
-// Строка журнала по итогу fillD0FromTiingo (или null, если спрашивать было некого)
+// Строка журнала по итогу fillD0FromTiingo (или null, если спрашивать было некого); у взятых — закрытие D0 (сверка с официальным)
 export function d0FillNote(r, asked) {
   if (!asked) return null;
-  const fmt = a => `${a.slice(0, 8).join(', ')}${a.length > 8 ? '…' : ''}`;
+  const fmt = a => `${a.slice(0, 8).map(t => (r.closes?.[t] ? `${t} ${r.closes[t]}` : t)).join(', ')}${a.length > 8 ? '…' : ''}`;
   const rej = Object.entries(r.rejected), fail = Object.keys(r.failed);
   return `бар D0 у Tiingo (Yahoo ответил без него у ${asked} бумаг): взят у ${r.filled.length}${r.filled.length ? ` (${fmt(r.filled)})` : ''}`
     + (rej.length ? `; не взят у ${rej.length} (${rej.slice(0, 4).map(([t, w]) => `${t}: ${w}`).join('; ')}${rej.length > 4 ? '…' : ''})` : '')
