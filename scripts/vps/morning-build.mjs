@@ -277,16 +277,18 @@ export const prevTradingDay = (data, d0) => { const s = readPriceCache(data, 'SP
 const hasBarOn = (data, sym, iso) => (readPriceCache(data, sym) ?? []).some(x => x[0] === iso);
 // Запасной источник бара D0 (lib/d0fill.mjs): бумаги дня без бара D0 после ответа Yahoo — к Tiingo. Тот же шаг делает сборка GitHub
 // (scripts/prices.mjs): иначе бумага была бы только в одном списке, и бот счёл бы это расхождением. -> взятые тикеры
-// Бумагу, по которой Tiingo уже ответил определённо (бар взят или отвергнут), второй раз за ночь не спрашиваем: дневные цены у него готовы к
-// 20:00 ET, и в круге дозапроса переспрашиваются только бумаги, по которым запрос сорвался (сеть, 5xx, лимит).
+// Бумагу, по которой решение уже есть (бар взят, Tiingo отказал, в список она не попадёт), второй раз за ночь не спрашиваем: дневные цены у
+// Tiingo готовы к 20:00 ET, и в круге дозапроса переспрашиваются только бумаги, по которым запрос сорвался (сеть, 5xx). Ответ 429 (лимит
+// бесплатного тарифа — 50 запросов в час на обе сборки) выключает Tiingo до конца ночи.
 async function tiingoD0(opts, ctx, syms, d0, where) {
   const done = (ctx.tiingoDone ??= new Set());
   const ask = syms.filter(sym => !done.has(sym));
-  if (!opts.tiingoToken || !ask.length) return [];
+  if (!opts.tiingoToken || ctx.tiingoOff || !ask.length) return [];
   const r = await fillD0FromTiingo(opts.data, ask, d0, prevTradingDay(opts.data, d0), { token: opts.tiingoToken, base: opts.tiingoUrl,
     ...(opts.tiingoFetch ? { fetchImpl: opts.tiingoFetch, pauseMs: 0 } : {}) });
   log(`${where}: ${d0FillNote(r, ask.length)}`);
-  for (const sym of [...r.filled, ...Object.keys(r.rejected)]) done.add(sym);
+  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped)]) done.add(sym);
+  if (r.limited) ctx.tiingoOff = true;
   if (r.filled.length) ctx.d0Tiingo = [...new Set([...(ctx.d0Tiingo ?? []), ...r.filled])];
   return r.filled;
 }

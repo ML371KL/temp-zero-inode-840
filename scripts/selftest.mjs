@@ -2689,11 +2689,15 @@ ok('бар D0 у Tiingo: берётся только проверенный; ч�
   assert.match(why([row(PD, 34.6), row(D, 37.85)], null), /нет ряда/);
   assert.equal(tiingoSymbol('brk.b'), 'BRK-B');
 });
-await okAsync('бар D0 у Tiingo: запрос по каждой бумаге с токеном в заголовке, бар дописан в кэш; без токена — ни одного запроса; сбой и отказ различаются', async () => {
+await okAsync('бар D0 у Tiingo: спрашиваются только бумаги, которые могут попасть в список (оборот и цена по D−1), самые ликвидные первыми; токен в заголовке; сбой, отказ и отсев различаются', async () => {
   const dir = join(TMP, '..', '.selftest-d0fill');
   rmSync(dir, { recursive: true, force: true });
   const D = '2026-12-17', PD = '2026-12-16';
-  for (const t of ['LIF', 'XPRO', 'GONE', 'DOWN', 'HAS']) writePriceCache(dir, t, [['2026-12-15', 10, 10, 1e6], [PD, 10, 10, 1e6], ...(t === 'HAS' ? [[D, 10.5, 10.5, 1e6]] : [])]);
+  // 20 баров по D−1: оборот = цена × объём; у THINV — $1 млн, у PENNY — цена $2, у HAS бар D0 уже есть
+  const bars = (px, vol) => bizDays('2026-11-17', PD).slice(-20).map(d => [d, px, px, vol]);
+  const caches = { LIF: [10, 3e6], XPRO: [10, 2e6], GONE: [10, 1e6], DOWN: [10, 1e6], THINV: [10, 1e5], PENNY: [2, 1e7] };
+  for (const [t, [px, vol]] of Object.entries(caches)) writePriceCache(dir, t, bars(px, vol));
+  writePriceCache(dir, 'HAS', [...bars(10, 1e6), [D, 10.5, 10.5, 1e6]]);
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), auth: init.headers.Authorization });
@@ -2703,15 +2707,29 @@ await okAsync('бар D0 у Tiingo: запрос по каждой бумаге 
     return new Response(JSON.stringify([{ date: PD + 'T00:00:00.000Z', close: 10, volume: 5e5 }, { date: D + 'T00:00:00.000Z', close: 10.4, volume: 7e5, splitFactor: 1 }]), { status: 200 });
   };
   try {
-    let r = await fillD0FromTiingo(dir, ['LIF', 'XPRO', 'GONE', 'DOWN', 'HAS', 'LIF', 'NEWT'], D, PD, { token: 'SEKRET-T', fetchImpl, pauseMs: 0 });
+    let r = await fillD0FromTiingo(dir, ['XPRO', 'GONE', 'DOWN', 'HAS', 'LIF', 'XPRO', 'NEWT', 'THINV', 'PENNY'], D, PD, { token: 'SEKRET-T', fetchImpl, pauseMs: 0 });
     assert.deepEqual(r.filled, ['LIF', 'XPRO']);
-    assert.deepEqual(Object.keys(r.rejected), ['GONE', 'NEWT']); assert.deepEqual(Object.keys(r.failed), ['DOWN'], 'сбой сервиса — не «нет бумаги»');
-    assert.match(r.rejected.NEWT, /нет ряда/, 'бумага без ряда в кэше: сверить не с чем — без запроса');
-    assert.equal(calls.length, 4, 'повтор тикера не удваивает запрос; бумага с баром D0 и бумага без ряда не спрашиваются');
+    assert.deepEqual(calls.map(c => /daily\/([^/]+)\//.exec(c.url)[1]), ['LIF', 'XPRO', 'DOWN', 'GONE'], 'по обороту по D−1: LIF $30 млн, XPRO $20 млн, затем $10 млн по алфавиту; повтор тикера — один запрос');
+    assert.deepEqual(Object.keys(r.rejected), ['GONE']); assert.deepEqual(Object.keys(r.failed), ['DOWN'], 'сбой сервиса — не «нет бумаги»');
+    assert.deepEqual(Object.keys(r.skipped).sort(), ['NEWT', 'PENNY', 'THINV'], 'без ряда, дешёвая и неликвидная — без запроса (бумага с баром D0 — вовсе не в счёте)');
+    assert.match(r.skipped.THINV, /оборот до 2026-12-16 \$1\.0 млн — ниже \$5 млн/); assert.match(r.skipped.PENNY, /ниже \$4/); assert.match(r.skipped.NEWT, /нет ряда/);
     assert.equal(calls[0].auth, 'Token SEKRET-T'); assert.ok(!calls.some(c => c.url.includes('SEKRET')), 'токен не в адресе');
     assert.match(calls[0].url, /\/tiingo\/daily\/LIF\/prices\?startDate=2026-12-16&endDate=2026-12-17&format=json$/);
     assert.deepEqual(readPriceCache(dir, 'LIF').at(-1), [D, 10.4, 10.4, 7e5]);
-    assert.match(d0FillNote(r, 6), /у 6 бумаг\): взят у 2 \(LIF 10\.4, XPRO 10\.4\); не взят у 2 \(GONE: Tiingo: HTTP 404; NEWT: в кэше нет ряда — сверить не с чем\); сбой запроса у 1 \(DOWN\)/);
+    assert.match(d0FillNote(r, 8), /у 8 бумаг\): взят у 2 \(LIF 10\.4, XPRO 10\.4\); не взят у 1 \(GONE: Tiingo: HTTP 404\); сбой запроса у 1 \(DOWN\); не спрашивали 3/);
+    // лимит: первый ответ 429 — остальные не спрашиваются, вызов помечен limited
+    calls.length = 0;
+    for (const t of ['LIF', 'XPRO']) writePriceCache(dir, t, bars(10, 3e6));
+    r = await fillD0FromTiingo(dir, ['LIF', 'XPRO', 'DOWN'], D, PD, { token: 'SEKRET-T', fetchImpl: async u => { calls.push({ url: String(u) }); return new Response('', { status: 429 }); }, pauseMs: 0 });
+    assert.deepEqual([calls.length, r.limited, r.filled.length, Object.keys(r.failed).sort()], [1, true, 0, ['DOWN', 'LIF', 'XPRO']]);
+    assert.match(d0FillNote(r, 3), /лимит Tiingo, до конца ночи не спрашиваем/);
+    // не больше maxSymbols за вызов
+    calls.length = 0;
+    const many = Array.from({ length: 25 }, (_, i) => 'M' + String(i).padStart(2, '0'));
+    for (const t of many) writePriceCache(dir, t, bars(10, 1e6));
+    r = await fillD0FromTiingo(dir, many, D, PD, { token: 'SEKRET-T', fetchImpl, pauseMs: 0 });
+    assert.deepEqual([calls.length, r.filled.length, Object.keys(r.skipped).length], [20, 20, 5]);
+    assert.match(r.skipped.M24, /сверх 20 за вызов/);
     calls.length = 0;
     r = await fillD0FromTiingo(dir, ['DOWN'], D, PD, { token: '', fetchImpl, pauseMs: 0 });
     assert.deepEqual([calls.length, r.filled.length], [0, 0], 'без токена шага нет');
