@@ -23,7 +23,7 @@ import { fetchSymbolRanges, writeSymbolRanges, loadSymbolRanges } from './lib/sy
 import { loadAllTrades, loadTickerRef, resolveTicker, classFetchTickers, issuerCategory, plausibleTicker, exchangeCounts } from './lib/universe.mjs';
 import { openBarDay, dropOpenBars } from './lib/session.mjs';
 import { nyWall } from './lib/nytime.mjs';
-import { fillD0FromTiingo, d0FillNote } from './lib/d0fill.mjs';
+import { fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote } from './lib/d0fill.mjs';
 import { isNonCommon } from './lib/gates.mjs';
 import { MORNING } from './lib/morning.mjs';
 import { join } from 'node:path';
@@ -161,6 +161,8 @@ let staleQueued = MODE !== 'daily' || OPENS_ONLY;   // устаревшие ря
 // одиночных «залётных» баров снято фильтром. Числа уходят в _quality.json и в meta.json,
 // чтобы порча данных была видна на панели, а не только в логе прогона.
 const quality = { rejectedMeta: {}, droppedBars: 0, dirtySeries: 0, exchanges: {} };
+// Котировки из меты ответов Yahoo (parseYahooChart → quote) и сплиты — для запасного бара D0 после прохода (lib/d0fill.mjs)
+const quotes = new Map();
 for (let qi = 0; qi < list.length || !staleQueued; qi++) {
   if (qi >= list.length) {
     staleQueued = true;
@@ -180,6 +182,7 @@ for (let qi = 0; qi < list.length || !staleQueued; qi++) {
     console.log(`[prices] ${t}: ответ не про американскую бумагу (${res.rejected}) — ряд отвергнут`);
   }
   res = closedOnly(res);
+  if (res.quote) quotes.set(t, { quote: res.quote, splits: res.splits ?? [] });
   if (OPENS_ONLY) {
     if (res.ohlc) { mergeOpens(opens, t, pickOpens(res.ohlc, all.get(t)?.fd, { all: OPENS_BENCH.includes(t), vol: volumesOf(res.series) })); ok++; }
     else miss++;
@@ -227,14 +230,15 @@ for (let qi = 0; qi < list.length || !staleQueued; qi++) {
   }
 }
 
-// Запасной источник бара D0 (lib/d0fill.mjs, задание 18.12.2026): у бумаг последнего дня подачи, которым Yahoo отдал ряд без бара D0, бар
-// берётся у Tiingo — тот же шаг, что у ночной сборки сервера (scripts/vps/morning-build.mjs). Иначе бумага была бы только в одном из двух
+// Запасной бар D0 (lib/d0fill.mjs, задание 18.12.2026): у бумаг последнего дня подачи, которым Yahoo отдал ряд без бара D0, бар берётся из
+// котировки того же ответа (слой 1, без запросов), а что не закрыто — у Tiingo (слой 2, с TIINGO_TOKEN) — тот же шаг, что у ночной сборки
+// сервера (scripts/vps/morning-build.mjs). Иначе бумага была бы только в одном из двух
 // списков, а бот торгует их пересечение. Бумаги — как план докачки сервера (compute.mjs --plan): покупки дня подачи от MORNING.minVal в
 // обыкновенных акциях, тикер строки и кандидаты в класс; кого из них спрашивать, решает общий отбор lib/d0fill.mjs (оборот и цена по D−1).
 // D0 — как d0Of в compute.mjs: последний бар SPY не позже дня подачи и не старше четырёх дней. Незакрытый день не трогаем (правило
-// lib/session.mjs). Без TIINGO_TOKEN шага нет.
+// lib/session.mjs). Без TIINGO_TOKEN работает только слой 1.
 const TIINGO_TOKEN = process.env.TIINGO_TOKEN ?? '';
-if (MODE === 'daily' && !OPENS_ONLY && TIINGO_TOKEN) {
+if (MODE === 'daily' && !OPENS_ONLY) {
   const fd = latestFilingDays(trades, 1)[0];
   const spyS = readPriceCache(DATA, 'SPY') ?? [];
   const iD = fd ? spyS.findLastIndex(x => x[0] <= fd) : -1;
@@ -248,8 +252,13 @@ if (MODE === 'daily' && !OPENS_ONLY && TIINGO_TOKEN) {
     }
     const need = [...day].filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === d0));
     if (need.length) {
-      const r = await fillD0FromTiingo(DATA, need, d0, spyS[iD - 1][0], { token: TIINGO_TOKEN });
-      console.log(`[prices] ${d0FillNote(r, need.length)}`);
+      const q = fillD0FromQuotes(DATA, quotes, need, d0, spyS[iD - 1][0]);
+      console.log(`[prices] ${quoteFillNote(q, need.length)}`);
+      const rest = need.filter(t => !q.filled.includes(t));
+      if (rest.length && TIINGO_TOKEN) {
+        const r = await fillD0FromTiingo(DATA, rest, d0, spyS[iD - 1][0], { token: TIINGO_TOKEN });
+        console.log(`[prices] ${d0FillNote(r, rest.length)}`);
+      }
     }
   }
 }

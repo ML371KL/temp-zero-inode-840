@@ -3,7 +3,9 @@
 // бумага уходит в unpriced, и бот (ibkr-bot-840, merge_lists — пересечение списков сервера и GitHub) её не покупает, даже если более
 // поздняя сборка её уже оценила (18.12.2026: план из одной бумаги вместо трёх).
 //
-// Правило: бумаге дня, у которой после прохода Yahoo нет бара D0, бар D0 берётся у Tiingo (дневные цены US — к 17:30 ET, поправки бирж — до
+// Правило — два слоя. Первый: котировка из меты того же ответа Yahoo (цена, время и объём основной сессии; parseYahooChart → quote) —
+// если она за D0 и не раньше закрытия сессии, из неё собирается бар D0 (d0BarFromQuote): без запросов и без токенов. Второй — для того,
+// что первый не закрыл: бар D0 берётся у Tiingo (дневные цены US — к 17:30 ET, поправки бирж — до
 // 20:00 ET, https://www.tiingo.com/documentation/end-of-day). Обе сборки (сервер и GitHub) делают это одним кодом — иначе бумага была бы
 // только в одном списке, и бот увидел бы расхождение. Тариф владельца с 12.2026 — бесплатный: 50 запросов в час и 1 000 в сутки на токен,
 // общий для обеих сборок и шага делистнутых. Поэтому спрашиваются только бумаги, которые могут попасть в список: оборот за 20 баров по
@@ -18,6 +20,8 @@
 // одинаково. Следующий полный прогон GitHub заменит бар рядом Yahoo (кэш замещается целиком). Цену плана бот и так сверяет с закрытием
 // у брокера (price_sanity_pct, 5%).
 import { readPriceCache, writePriceCache, turnover20 } from './prices.mjs';
+import { nyWall } from './nytime.mjs';
+import { marketCloseEt } from './calendar.mjs';
 
 export const D0FILL = {
   base: 'https://api.tiingo.com',
@@ -32,6 +36,68 @@ export const D0FILL = {
 
 // Тикер панели -> символ Tiingo: класс акций через дефис (BRK.B -> BRK-B), как и у Yahoo
 export const tiingoSymbol = t => String(t).trim().toUpperCase().replace(/\./g, '-');
+
+const rnd4 = v => Math.round(v * 10000) / 10000;
+// Котировка из меты ответа Yahoo -> бар D0 [d0, цена, цена, объём] или { why }. Берётся, только если котировка за D0 и не раньше закрытия
+// основной сессии этого дня (13:00 в сокращённый день): котировка в торги — недозакрытая цена, котировка за D−1 — устаревшая. Дальше —
+// те же сверки с кэшем, что у Tiingo: последний бар кэша — prevDay, скачок к нему не больше maxJump, сплита в D0 нет (splits ответа).
+export function d0BarFromQuote(quote, d0, cached, prevDay, splits = [], p = D0FILL) {
+  if (!quote) return { why: 'в ответе нет котировки' };
+  const wall = nyWall(quote.time * 1000), day = wall.slice(0, 10), hm = wall.slice(11, 16), close = marketCloseEt(d0);
+  if (day !== d0) return { why: `котировка за ${day}` };
+  if (!close || hm < close) return { why: `котировка ${hm} ET — до закрытия сессии` };
+  if (!(quote.price > 0)) return { why: 'в котировке нет цены' };
+  if (!(quote.volume > 0)) return { why: 'в котировке нет объёма' };
+  if ((splits ?? []).some(x => x[0] === d0)) return { why: 'сплит в день D0' };
+  const last = cached?.length ? cached[cached.length - 1] : null;
+  if (!last) return { why: 'в кэше нет ряда — сверить не с чем' };
+  if (last[0] >= d0) return { why: 'бар D0 в кэше уже есть' };
+  if (last[0] !== prevDay) return { why: `последний бар кэша ${last[0]}, а не ${prevDay}` };
+  if (Math.abs(quote.price / last[1] - 1) > p.maxJump) return { why: `скачок ${((quote.price / last[1] - 1) * 100).toFixed(0)}% к ${prevDay}` };
+  return { bar: [d0, rnd4(quote.price), rnd4(quote.price), Math.round(quote.volume)] };
+}
+
+// Первый слой для бумаг syms без бара D0: got — ответы Yahoo того же прохода (Map тикер -> parseYahooChart; у сборки GitHub — { quote,
+// splits }). Бар дописывается в кэш копии данных. -> { filled, closes, rejected } (запросов нет).
+export function fillD0FromQuotes(dataDir, got, syms, d0, prevDay, p = D0FILL) {
+  const out = { filled: [], closes: {}, rejected: {} };
+  if (!d0 || !prevDay) return out;
+  for (const sym of new Set(syms ?? [])) {
+    const res = got?.get(sym);
+    const cached = readPriceCache(dataDir, sym);
+    const v = d0BarFromQuote(res?.quote, d0, cached, prevDay, res?.splits, p);
+    if (!v.bar) { out.rejected[sym] = v.why; continue; }
+    writePriceCache(dataDir, sym, [...cached, v.bar]);
+    out.filled.push(sym);
+    out.closes[sym] = v.bar[1];
+  }
+  return out;
+}
+
+// Сверка первого слоя в обычную ночь: у бумаг, чей ответ Yahoo принёс и бар D0, и котировку за D0 после закрытия, — совпадает ли цена
+// котировки с закрытием бара (в пределах tol). -> { total, off: [[тикер, котировка, закрытие бара]] }
+export function quoteVsBar(got, d0, tol = 0.005) {
+  const out = { total: 0, off: [] };
+  const close = d0 ? marketCloseEt(d0) : null;
+  for (const [sym, res] of got ?? []) {
+    const bar = res?.series?.find(x => x[0] === d0), q = res?.quote;
+    if (!bar || !q || !close) continue;
+    const wall = nyWall(q.time * 1000);
+    if (wall.slice(0, 10) !== d0 || wall.slice(11, 16) < close) continue;
+    out.total++;
+    if (Math.abs(q.price / bar[1] - 1) > tol) out.off.push([sym, q.price, bar[1]]);
+  }
+  return out;
+}
+
+// Строка журнала по первому слою (или null, если спрашивать было некого)
+export function quoteFillNote(r, asked) {
+  if (!asked) return null;
+  const rej = Object.entries(r.rejected);
+  return `бар D0 из котировки Yahoo (ряд без него у ${asked} бумаг): взят у ${r.filled.length}`
+    + (r.filled.length ? ` (${r.filled.slice(0, 8).map(t => `${t} ${r.closes[t]}`).join(', ')}${r.filled.length > 8 ? '…' : ''})` : '')
+    + (rej.length ? `; не взят у ${rej.length} (${rej.slice(0, 4).map(([t, w]) => `${t}: ${w}`).join('; ')}${rej.length > 4 ? '…' : ''})` : '');
+}
 
 // Строки Tiingo за [from, d0] -> бар D0 для кэша [d0, close, close, volume] или { why } — почему не взят.
 // cached — ряд кэша (readPriceCache), prevDay — предыдущий торговый день (последний бар кэша должен быть им).

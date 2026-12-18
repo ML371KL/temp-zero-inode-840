@@ -15,7 +15,7 @@ import {
   parseYahooChart, readPriceCache, cachedTail, TAIL_KEEP,
 } from './lib/prices.mjs';
 import { barsFrom, fetchBars, applyBars } from './lib/bars.mjs';
-import { d0BarFromTiingo, fillD0FromTiingo, tiingoSymbol, d0FillNote } from './lib/d0fill.mjs';
+import { d0BarFromTiingo, fillD0FromTiingo, tiingoSymbol, d0FillNote, d0BarFromQuote, fillD0FromQuotes, quoteVsBar, quoteFillNote } from './lib/d0fill.mjs';
 import { isSecClosed, isMarketClosed } from './lib/calendar.mjs';
 import * as buildCalendar from './lib/calendar.mjs';
 import * as webCalendar from '../web/calendar.js';
@@ -2688,6 +2688,45 @@ ok('бар D0 у Tiingo: берётся только проверенный; ч�
   assert.match(why([row(PD, 34.6), row(D, 37.85)], cached.slice(0, 1)), /последний бар кэша 2026-12-15/, 'в кэше дыра на D−1 — не дописываем');
   assert.match(why([row(PD, 34.6), row(D, 37.85)], null), /нет ряда/);
   assert.equal(tiingoSymbol('brk.b'), 'BRK-B');
+});
+ok('бар D0 из котировки Yahoo: мета ответа за D0 после закрытия даёт бар; котировка за D−1 или в торги, без объёма, сплит в D0, скачок — нет', () => {
+  const D = '2026-12-17', PD = '2026-12-16';
+  const cached = [['2026-12-15', 35.8, 35.8, 986800], [PD, 34.6, 34.6, 1358700]];
+  const q = (wall, price = 37.85, volume = 838551) => ({ price, time: nyToMs(wall) / 1000, volume });
+  assert.deepEqual(d0BarFromQuote(q(`${D}T16:00:01`), D, cached, PD), { bar: [D, 37.85, 37.85, 838551] }, 'LIF 17.12.2026: котировка 16:00:01 — закрытие');
+  const why = (quote, extra = {}) => d0BarFromQuote(quote, extra.d0 ?? D, extra.cached ?? cached, extra.prev ?? PD, extra.splits ?? []).why ?? '';
+  assert.match(why(q(`${PD}T16:00:00`)), /котировка за 2026-12-16/, 'устаревшая котировка — бара нет');
+  assert.match(why(q(`${D}T15:59:00`)), /до закрытия сессии/, 'котировка в торги — недозакрытая цена');
+  assert.match(why(q(`${D}T16:00:01`, 37.85, 0)), /нет объёма/);
+  assert.match(why(q(`${D}T16:00:01`), { splits: [[D, 2]] }), /сплит/);
+  assert.match(why(q(`${D}T16:00:01`, 52)), /скачок 50%/);
+  assert.match(why(q(`${D}T16:00:01`), { cached: cached.slice(0, 1) }), /последний бар кэша 2026-12-15/);
+  assert.match(why(null), /нет котировки/);
+  // сокращённый день (27.11.2026, закрытие 13:00): котировка 13:00 — уже закрытие
+  const C = [['2026-11-25', 10, 10, 1e6]];
+  assert.deepEqual(d0BarFromQuote({ price: 10.2, time: nyToMs('2026-11-27T13:00:02') / 1000, volume: 5e5 }, '2026-11-27', C, '2026-11-25'), { bar: ['2026-11-27', 10.2, 10.2, 5e5] });
+  // разбор ответа: котировка из меты есть, только если в мете есть цена и время
+  const ch = chartOf([[PD, 34.6, 34.6, 1358700]]);
+  assert.equal(parseYahooChart(ch).quote, undefined);
+  Object.assign(ch.chart.result[0].meta, { regularMarketPrice: 37.85, regularMarketTime: nyToMs(`${D}T16:00:01`) / 1000, regularMarketVolume: 838551 });
+  assert.deepEqual(parseYahooChart(ch).quote, { price: 37.85, time: nyToMs(`${D}T16:00:01`) / 1000, volume: 838551 });
+  // сверка слоя в обычную ночь: котировка против бара D0 того же ответа
+  const both = (close, price) => ({ series: [[PD, 30, 30, 1], [D, close, close, 1]], quote: { price, time: nyToMs(`${D}T16:00:00`) / 1000, volume: 1 } });
+  const v = quoteVsBar(new Map([['A', both(10, 10)], ['B', both(10, 10.2)], ['C', { series: [[PD, 1, 1, 1]], quote: null }]]), D);
+  assert.deepEqual(v, { total: 2, off: [['B', 10.2, 10]] });
+});
+ok('бар D0 из котировки Yahoo: слой пишет бар в кэш и называет отказы', () => {
+  const dir = join(TMP, '..', '.selftest-d0quote');
+  rmSync(dir, { recursive: true, force: true });
+  const D = '2026-12-17', PD = '2026-12-16', t = nyToMs(`${D}T16:00:01`) / 1000;
+  for (const x of ['LIF', 'XPRO']) writePriceCache(dir, x, [['2026-12-15', 10, 10, 1e6], [PD, 10, 10, 1e6]]);
+  try {
+    const got = new Map([['LIF', { quote: { price: 10.3, time: t, volume: 7e5 } }], ['XPRO', { quote: { price: 10.1, time: nyToMs(`${PD}T16:00:01`) / 1000, volume: 7e5 } }]]);
+    const r = fillD0FromQuotes(dir, got, ['LIF', 'XPRO', 'NONE'], D, PD);
+    assert.deepEqual(r.filled, ['LIF']); assert.deepEqual(Object.keys(r.rejected), ['XPRO', 'NONE']);
+    assert.deepEqual(readPriceCache(dir, 'LIF').at(-1), [D, 10.3, 10.3, 7e5]);
+    assert.match(quoteFillNote(r, 3), /ряд без него у 3 бумаг\): взят у 1 \(LIF 10\.3\); не взят у 2 \(XPRO: котировка за 2026-12-16; NONE: в ответе нет котировки\)/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 await okAsync('бар D0 у Tiingo: спрашиваются только бумаги, которые могут попасть в список (оборот и цена по D−1), самые ликвидные первыми; токен в заголовке; сбой, отказ и отсев различаются', async () => {
   const dir = join(TMP, '..', '.selftest-d0fill');
@@ -5932,7 +5971,8 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   // попадает (порог $10 млн); VANISH со второго запроса источнику неизвестна
   // onAsk(sym, n) — вызывается при n-м запросе бумаги к источнику (часы теста можно сдвинуть: медленный ответ); botSplit — файл
   // сводки бота для блока bot
-  async function d0Fixture(name, { lateAt = 3, pages = null, failPutAt = [], conflictPutAt = [], onAsk = null, botSplit = null } = {}) {
+  // lateQuote(D) — мета котировки в ответе по LATE (regularMarketPrice/Time/Volume): ряд без бара D0, а котировка дня есть
+  async function d0Fixture(name, { lateAt = 3, pages = null, failPutAt = [], conflictPutAt = [], onAsk = null, botSplit = null, lateQuote = null } = {}) {
     const base = join(ROOT, name), work = join(base, 'vps'), data = join(work, 'repo');
     rmSync(base, { recursive: true, force: true });
     const days = bizDays('2024-01-02', today), D = days.filter(d => d <= addDaysIso(today, -6)).at(-1), PD = days[days.indexOf(D) - 1];
@@ -5950,7 +5990,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const upTo = from => series => chartOf(series.filter(r => r[0] >= from));
     const charts = {
       SPY: from => upTo(from)(flat(D)), IWM: from => upTo(from)(flat(D)), DAYA: from => upTo(from)(flat(D)),
-      LATE: from => upTo(from)(flat(nth('LATE') >= lateAt ? D : PD)),
+      LATE: from => { const c = upTo(from)(flat(nth('LATE') >= lateAt ? D : PD)); if (lateQuote) Object.assign(c.chart.result[0].meta, lateQuote(D)); return c; },
       THIN: from => upTo(from)(flat(nth('THIN') >= 2 ? D : PD, 5e4)),
       VANISH: from => (nth('VANISH') >= 2 ? { chart: { result: [] } } : upTo(from)(flat(PD))),
       GONE: () => ({ chart: { result: [] } }),
@@ -6032,6 +6072,25 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     };
     return { fetchImpl, calls };
   };
+
+  await okAsync('бар D0 из котировки Yahoo: ряд LATE без бара D0, котировка дня в том же ответе — LATE в первом же списке, к Tiingo не ходим', async () => {
+    const f = await d0Fixture('.selftest-d0quote-1', { lateAt: Infinity, lateQuote: D => ({ regularMarketPrice: 101, regularMarketTime: nyToMs(`${D}T16:00:02`) / 1000, regularMarketVolume: 1e6 }) });
+    const tg = tiingoOf(f);
+    f.opts.tiingoToken = 'tt'; f.opts.tiingoFetch = tg.fetchImpl;
+    try {
+      const { value: [ctx, w], lines } = await quiet(async () => {
+        const ctx = await firstBuild(f);
+        return [ctx, await mb.waitD0(f.opts, f.D, ctx, f.clock.at() + 5_000, f.clock)];
+      });
+      const day = f.sent(0).days.find(d => d.date === f.D);
+      assert.ok(day.rows.some(r => r.t === 'LATE' && r.main), 'LATE в основном списке первой отправки');
+      assert.deepEqual(readPriceCache(f.data, 'LATE').at(-1), [f.D, 101, 101, 1e6]);
+      assert.deepEqual([ctx.d0Quote, ctx.d0Tiingo], [['LATE'], undefined]);
+      assert.ok(!tg.calls.some(u => /\/LATE\//.test(u)), 'LATE закрыт котировкой — к Tiingo не спрашивали');
+      assert.ok(lines.some(l => /докачка: бар D0 из котировки Yahoo \(ряд без него у \d бумаг\): взят у 1 \(LATE 101\)/.test(l)), lines.join('\n'));
+      assert.ok(!w.left.includes('LATE'));
+    } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
+  });
 
   await okAsync('запасной источник бара D0: Yahoo так и не дал бар LATE — его бар у Tiingo, LATE в первом же списке, дозапрос его не ждёт, отметка d0Tiingo', async () => {
     const f = await d0Fixture('.selftest-d0tiingo-1', { lateAt: Infinity });
