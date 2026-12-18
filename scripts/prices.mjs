@@ -23,6 +23,7 @@ import { fetchSymbolRanges, writeSymbolRanges, loadSymbolRanges } from './lib/sy
 import { loadAllTrades, loadTickerRef, resolveTicker, classFetchTickers, issuerCategory, plausibleTicker, exchangeCounts } from './lib/universe.mjs';
 import { openBarDay, dropOpenBars } from './lib/session.mjs';
 import { nyWall } from './lib/nytime.mjs';
+import { fillD0FromTiingo, d0FillNote } from './lib/d0fill.mjs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -221,6 +222,25 @@ for (let qi = 0; qi < list.length || !staleQueued; qi++) {
     const m = state.missing[t] ?? { tries: 0 };
     m.tries++; m.last = today;
     state.missing[t] = m;
+  }
+}
+
+// Запасной источник бара D0 (lib/d0fill.mjs, задание 18.12.2026): у бумаг последнего дня подачи, которым Yahoo отдал ряд без бара D0, бар
+// берётся у Tiingo — тот же шаг, что у ночной сборки сервера (scripts/vps/morning-build.mjs). Иначе бумага была бы только в одном из двух
+// списков, а бот торгует их пересечение. D0 — как d0Of в compute.mjs: последний бар SPY не позже дня подачи и не старше четырёх дней.
+// Незакрытый день не трогаем (правило lib/session.mjs). Без TIINGO_TOKEN шага нет.
+const TIINGO_TOKEN = process.env.TIINGO_TOKEN ?? '';
+if (MODE === 'daily' && !OPENS_ONLY && TIINGO_TOKEN) {
+  const fd = latestFilingDays(trades, 1)[0];
+  const spyS = readPriceCache(DATA, 'SPY') ?? [];
+  const iD = fd ? spyS.findLastIndex(x => x[0] <= fd) : -1;
+  const d0 = iD > 0 && spyS[iD][0] >= addDaysIso(fd, -4) ? spyS[iD][0] : null;
+  if (d0 && openBarDay(nowMs()) !== d0) {
+    const need = [...all.entries()].filter(([t, v]) => v.last === fd && !(readPriceCache(DATA, t) ?? []).some(x => x[0] === d0)).map(([t]) => t);
+    if (need.length) {
+      const r = await fillD0FromTiingo(DATA, need, d0, spyS[iD - 1][0], { token: TIINGO_TOKEN });
+      console.log(`[prices] ${d0FillNote(r, need.length)}`);
+    }
   }
 }
 

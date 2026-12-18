@@ -82,8 +82,12 @@ jobs:
       - name: Живой контур EDGAR
         run: node scripts/live.mjs --time-budget-min 60 --fpi-fill --full-index-fallback
 
-      # Инкрементально: прошлые кварталы в состоянии, перечитывается только текущий form.idx
+      # Инкрементально: прошлые кварталы в состоянии, перечитывается только текущий form.idx.
+      # TIINGO_TOKEN — запасной источник бара D0 у бумаг последнего дня подачи, которым Yahoo отдал ряд без него (scripts/lib/d0fill.mjs);
+      # тот же шаг делает ночная сборка сервера. Без секрета шаг цен работает как раньше.
       - name: Обновление цен
+        env:
+          TIINGO_TOKEN: ${{ secrets.TIINGO_TOKEN }}
         run: node scripts/prices.mjs --mode daily --time-budget-min 55
 
       # Делистнутые бумаги: Yahoo их не отдаёт, поэтому выжившесть закрывается только

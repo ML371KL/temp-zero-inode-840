@@ -19,6 +19,7 @@
 //      к отправляемому тексту прикладывается сводка бота ib840      — блок bot для страницы (scripts/lib/botsplit.mjs, файл
 //      «что дал каждый контур», если бот её написал                   --bot-split); список не меняется, неудача вставки — не сбой
 //   8. письмо (если в env есть TELEGRAM_*)                              — scripts/notify.mjs --sender vps; дубль исключает отметка в воркере
+//   5а. бар D0, которого нет у Yahoo, — у Tiingo (lib/d0fill.mjs, TIINGO_TOKEN; без токена шага нет) — тот же шаг у сборки GitHub
 //   9. дозапрос бара D0 (waitD0): события дня, которым Yahoo отдал ряд    — список уже отправлен; бар пришёл — список пересобирается и,
 //      без бара D0, переспрашиваются каждые --interval секунд до сборки    если строки дня изменились, отправляется заново. Не с --once,
 //      GitHub (GITHUB_BUILD_UTC), не позже --until                        --dry-run, --no-d0-wait и не когда письма идут с сервера
@@ -40,6 +41,7 @@ import { fetchBars, applyBars, applyLows, barsFrom, LOWS_BACK_DAYS } from '../li
 import { OPENS_BENCH, readOpens, opensOf } from '../lib/opens.mjs';
 import { readPriceCache } from '../lib/prices.mjs';
 import { BOT_SPLIT_FILE, attachBotSplitFile } from '../lib/botsplit.mjs';
+import { D0FILL, fillD0FromTiingo, d0FillNote } from '../lib/d0fill.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -63,6 +65,9 @@ export function parseArgs(argv, env = process.env) {
     token: env.PAPER_TOKEN || '',
     // сводка бота ib840 «что дал каждый контур» (scripts/lib/botsplit.mjs): прикладывается к списку при отправке в воркер
     botSplit: val('--bot-split', env.BOT_SPLIT_FILE || process.env.BOT_SPLIT_FILE || BOT_SPLIT_FILE),
+    // запасной источник бара D0 (lib/d0fill.mjs): без токена шаг не работает, сборка — как до правки
+    tiingoToken: env.TIINGO_TOKEN || '',
+    tiingoUrl: (env.TIINGO_URL || D0FILL.base).replace(/\/$/, ''),
     letters: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID),
     env,
   };
@@ -267,6 +272,19 @@ export function feedFillPending(opts, day, { lastChance = false } = {}) {
 }
 
 const lastBar = (data, t) => { const s = readPriceCache(data, t); return s?.length ? s[s.length - 1][0] : null; };
+// Торговый день перед d0 — по ряду SPY копии данных (бар D0 у бенчмарков докачан первым шагом); null — не определить
+export const prevTradingDay = (data, d0) => { const s = readPriceCache(data, 'SPY') ?? []; const i = s.findIndex(x => x[0] === d0); return i > 0 ? s[i - 1][0] : null; };
+const hasBarOn = (data, sym, iso) => (readPriceCache(data, sym) ?? []).some(x => x[0] === iso);
+// Запасной источник бара D0 (lib/d0fill.mjs): бумаги дня без бара D0 после ответа Yahoo — к Tiingo. Тот же шаг делает сборка GitHub
+// (scripts/prices.mjs): иначе бумага была бы только в одном списке, и бот счёл бы это расхождением. -> взятые тикеры
+async function tiingoD0(opts, ctx, syms, d0, where) {
+  if (!opts.tiingoToken || !syms.length) return [];
+  const r = await fillD0FromTiingo(opts.data, syms, d0, prevTradingDay(opts.data, d0), { token: opts.tiingoToken, base: opts.tiingoUrl,
+    ...(opts.tiingoFetch ? { fetchImpl: opts.tiingoFetch, pauseMs: 0 } : {}) });
+  log(`${where}: ${d0FillNote(r, syms.length)}`);
+  if (r.filled.length) ctx.d0Tiingo = [...new Set([...(ctx.d0Tiingo ?? []), ...r.filled])];
+  return r.filled;
+}
 // Дата не позже cap: у перекачиваемого ряда запрос должен начинаться с перекрытием до дня cap, даже если кэш ушёл дальше него
 const notAfter = (iso, cap) => (iso && cap && iso > cap ? cap : iso);
 // Бумаги, чей ответ источника кончился раньше копии данных (applyBars, stat.tail): их последние бары оставлены из ветки data — их записал
@@ -453,6 +471,7 @@ export async function attempt(opts, day, ctx) {
         // Ответ без бара D0 (stat.tail) — бар не перекачан, а оставлен из ветки data: повтор попытки попросит его снова
         for (const sym of refresh) if (r.got.has(sym) && !stat.tail.includes(sym)) done.add(sym);
         const lowsAdded = applyLows(opts.data, r.got, lowNeeds);
+        if (pass === 1) await tiingoD0(opts, ctx, Object.keys(plan.bars).filter(sym => names.includes(sym) && !hasBarOn(opts.data, sym, plan.d0)), plan.d0, 'докачка');
         // Бумаги дня без бара D0 и после ответа: после отправки списка их переспросит waitD0 (с той же даты, с теми же минимумами
         // дня). Бумагу, которой у Yahoo нет вовсе (missing), ждать незачем. Что из этого всё же получило бар (проход 2), waitD0
         // увидит по копии данных.
@@ -600,6 +619,8 @@ export async function waitD0(opts, day, ctx, deadlineMs, { sleepFn = sleep, nowF
         applyBars(opts.data, sub, { updated: day });
         applyLows(opts.data, sub, Object.fromEntries(Object.entries(w.lows ?? {}).filter(([sym]) => withBar.includes(sym))));
       }
+      // Yahoo снова без бара — запасной источник в том же круге (lib/d0fill.mjs)
+      withBar.push(...await tiingoD0(opts, ctx, left.filter(sym => !withBar.includes(sym) && !gone.includes(sym) && !hasD0(sym)), w.d0, `дозапрос ${out.rounds}`));
       // пришло — то, что после вливания действительно лежит в копии данных (чтение кэша может срезать бар)
       const now = withBar.filter(hasD0);
       if (now.length) {
@@ -672,7 +693,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
     const r = await attempt(opts, day, ctx);
     if (r.ok) {
       const writeDone = () => {
-        if (!opts.dry) writeJson(doneFile, { day, at: new Date().toISOString(), ...ctx.summary, ...(ctx.source === 'feed' ? { source: 'feed' } : {}), ...(ctx.d0Late?.length ? { d0Late: ctx.d0Late } : {}) });
+        if (!opts.dry) writeJson(doneFile, { day, at: new Date().toISOString(), ...ctx.summary, ...(ctx.source === 'feed' ? { source: 'feed' } : {}), ...(ctx.d0Late?.length ? { d0Late: ctx.d0Late } : {}),
+          ...(ctx.d0Tiingo?.length ? { d0Tiingo: ctx.d0Tiingo } : {}) });
       };
       writeDone();
       // Дозапрос бара D0: список уже отправлен, отметка «собрано» стоит; бумаги без бара дня переспрашиваются до сборки GitHub

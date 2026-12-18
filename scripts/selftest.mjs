@@ -15,6 +15,7 @@ import {
   parseYahooChart, readPriceCache, cachedTail, TAIL_KEEP,
 } from './lib/prices.mjs';
 import { barsFrom, fetchBars, applyBars } from './lib/bars.mjs';
+import { d0BarFromTiingo, fillD0FromTiingo, tiingoSymbol, d0FillNote } from './lib/d0fill.mjs';
 import { isSecClosed, isMarketClosed } from './lib/calendar.mjs';
 import * as buildCalendar from './lib/calendar.mjs';
 import * as webCalendar from '../web/calendar.js';
@@ -2667,6 +2668,54 @@ await okAsync('бары VPS: запрос к воркеру пачками, то
   calls.length = 0;
   r = await fetchBars('https://w.example', 'tok', items, { fetchImpl: mk(['http500', 'ok', 'ok']), sleep: noSleep });
   assert.equal(r.got.size, 25); assert.equal(Object.keys(r.failed).length, 20); assert.match(r.failed.T0, /HTTP 500/); assert.equal(r.limited, false);
+});
+
+// Запасной источник бара D0 (задание 18.12.2026, scripts/lib/d0fill.mjs): Yahoo отдал ряд без бара дня — бар берётся у Tiingo, только если он
+// за D0, с объёмом, без сплита, а закрытие накануне у Tiingo совпадает с кэшем (та же бумага и шкала) и скачок к нему не больше 40%
+ok('бар D0 у Tiingo: берётся только проверенный; чужая бумага, сплит, скачок, нет строки или объёма — бумага остаётся «без цены»', () => {
+  const D = '2026-12-17', PD = '2026-12-16';
+  const cached = [['2026-12-15', 35.8, 35.8, 986800], [PD, 34.6, 34.6, 1358700]];
+  const row = (date, close, extra = {}) => ({ date: date + 'T00:00:00.000Z', close, volume: 838551, splitFactor: 1, ...extra });
+  assert.deepEqual(d0BarFromTiingo([row(PD, 34.6), row(D, 37.85)], D, cached, PD), { bar: [D, 37.85, 37.85, 838551] }, 'LIF 17.12.2026');
+  const why = (rows, c = cached, prev = PD) => d0BarFromTiingo(rows, D, c, prev).why ?? '';
+  assert.match(why([row(PD, 34.6)]), /нет строки за 2026-12-17/);
+  assert.match(why([row(PD, 34.6), row(D, 37.85, { volume: 0 })]), /объём 0/);
+  assert.match(why([row(PD, 34.6), row(D, 18.9, { splitFactor: 2 })]), /сплит 2/);
+  assert.match(why([row(PD, 69.2), row(D, 75.7)]), /другая бумага или шкала/, 'закрытие накануне у Tiingo вдвое выше кэша — не та бумага');
+  assert.match(why([row(PD, 34.6), row(D, 52)]), /скачок 50%/);
+  assert.match(why([row(D, 37.85)]), /нет строки за 2026-12-16/, 'без строки накануне сверить не с чем');
+  assert.match(why([row(PD, 34.6), row(D, 37.85)], [...cached, [D, 37.8, 37.8, 1]]), /уже есть/);
+  assert.match(why([row(PD, 34.6), row(D, 37.85)], cached.slice(0, 1)), /последний бар кэша 2026-12-15/, 'в кэше дыра на D−1 — не дописываем');
+  assert.match(why([row(PD, 34.6), row(D, 37.85)], null), /нет ряда/);
+  assert.equal(tiingoSymbol('brk.b'), 'BRK-B');
+});
+await okAsync('бар D0 у Tiingo: запрос по каждой бумаге с токеном в заголовке, бар дописан в кэш; без токена — ни одного запроса; сбой и отказ различаются', async () => {
+  const dir = join(TMP, '..', '.selftest-d0fill');
+  rmSync(dir, { recursive: true, force: true });
+  const D = '2026-12-17', PD = '2026-12-16';
+  for (const t of ['LIF', 'XPRO', 'GONE', 'DOWN', 'HAS']) writePriceCache(dir, t, [['2026-12-15', 10, 10, 1e6], [PD, 10, 10, 1e6], ...(t === 'HAS' ? [[D, 10.5, 10.5, 1e6]] : [])]);
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), auth: init.headers.Authorization });
+    const sym = decodeURIComponent(/daily\/([^/]+)\/prices/.exec(String(url))[1]);
+    if (sym === 'GONE') return new Response('{"detail":"Not found."}', { status: 404 });
+    if (sym === 'DOWN') return new Response('', { status: 503 });
+    return new Response(JSON.stringify([{ date: PD + 'T00:00:00.000Z', close: 10, volume: 5e5 }, { date: D + 'T00:00:00.000Z', close: 10.4, volume: 7e5, splitFactor: 1 }]), { status: 200 });
+  };
+  try {
+    let r = await fillD0FromTiingo(dir, ['LIF', 'XPRO', 'GONE', 'DOWN', 'HAS', 'LIF', 'NEWT'], D, PD, { token: 'SEKRET-T', fetchImpl, pauseMs: 0 });
+    assert.deepEqual(r.filled, ['LIF', 'XPRO']);
+    assert.deepEqual(Object.keys(r.rejected), ['GONE', 'NEWT']); assert.deepEqual(Object.keys(r.failed), ['DOWN'], 'сбой сервиса — не «нет бумаги»');
+    assert.match(r.rejected.NEWT, /нет ряда/, 'бумага без ряда в кэше: сверить не с чем — без запроса');
+    assert.equal(calls.length, 4, 'повтор тикера не удваивает запрос; бумага с баром D0 и бумага без ряда не спрашиваются');
+    assert.equal(calls[0].auth, 'Token SEKRET-T'); assert.ok(!calls.some(c => c.url.includes('SEKRET')), 'токен не в адресе');
+    assert.match(calls[0].url, /\/tiingo\/daily\/LIF\/prices\?startDate=2026-12-16&endDate=2026-12-17&format=json$/);
+    assert.deepEqual(readPriceCache(dir, 'LIF').at(-1), [D, 10.4, 10.4, 7e5]);
+    assert.match(d0FillNote(r, 6), /у 6 бумаг\): взят у 2 \(LIF, XPRO\); не взят у 2 \(GONE: Tiingo: HTTP 404; NEWT: в кэше нет ряда — сверить не с чем\); сбой запроса у 1 \(DOWN\)/);
+    calls.length = 0;
+    r = await fillD0FromTiingo(dir, ['DOWN'], D, PD, { token: '', fetchImpl, pauseMs: 0 });
+    assert.deepEqual([calls.length, r.filled.length], [0, 0], 'без токена шага нет');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // --- сборка на VPS целиком против подставного воркера: копия данных фикстуры, у LIVA/SPY/IWM срезаны бары D0, всё докачивается ---
@@ -5951,6 +6000,56 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       const late = await quiet(() => mb.waitD0(f.opts, f.D, ctx, f.clock.at() + 500, f.clock));
       assert.deepEqual([late.value.rounds, late.value.left, f.asked('LATE')], [0, ['LATE'], 5], 'до срока меньше интервала — не ждём');
       assert.ok(late.lines.some(l => /дозапросить уже не успеть/.test(l)));
+    } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  // Tiingo в фикстуре: строки за D−1 и D0 по ряду фикстуры (закрытие 100 и 101); failFirst — первый запрос отвечает 503
+  const tiingoOf = (f, { failFirst = false } = {}) => {
+    const PD = bizDays('2024-01-02', today).filter(d => d < f.D).at(-1), calls = [];
+    const fetchImpl = async url => {
+      calls.push(String(url));
+      if (!/\/LATE\/prices/.test(String(url))) return new Response('{"detail":"Not found."}', { status: 404 });   // у Tiingo в фикстуре только LATE
+      if (failFirst && calls.filter(u => /\/LATE\//.test(u)).length === 1) return new Response('', { status: 503 });
+      return new Response(JSON.stringify([{ date: PD + 'T00:00:00.000Z', close: 100, volume: 1e6 }, { date: f.D + 'T00:00:00.000Z', close: 101, volume: 1e6, splitFactor: 1 }]), { status: 200 });
+    };
+    return { fetchImpl, calls };
+  };
+
+  await okAsync('запасной источник бара D0: Yahoo так и не дал бар LATE — его бар у Tiingo, LATE в первом же списке, дозапрос его не ждёт, отметка d0Tiingo', async () => {
+    const f = await d0Fixture('.selftest-d0tiingo-1', { lateAt: Infinity });
+    const tg = tiingoOf(f);
+    f.opts.tiingoToken = 'tt'; f.opts.tiingoFetch = tg.fetchImpl;
+    try {
+      const { value: [ctx, w], lines } = await quiet(async () => {
+        const ctx = await firstBuild(f);
+        return [ctx, await mb.waitD0(f.opts, f.D, ctx, f.clock.at() + 5_000, f.clock)];
+      });
+      const first = f.sent(0), day = first.days.find(d => d.date === f.D);
+      assert.ok(day.rows.some(r => r.t === 'LATE' && r.main), 'LATE в основном списке первой отправки');
+      assert.ok(!(day.unpriced ?? []).includes('LATE'));
+      assert.deepEqual(readPriceCache(f.data, 'LATE').at(-1), [f.D, 101, 101, 1e6]);
+      assert.deepEqual(ctx.d0Tiingo, ['LATE']);
+      assert.ok(tg.calls.length >= 1 && tg.calls.every(u => /\/(LATE|THIN|VANISH)\/prices/.test(u)), 'к Tiingo — только бумаги без бара D0: ' + tg.calls.join(' '));
+      assert.ok(lines.some(l => /докачка: бар D0 у Tiingo \(Yahoo ответил без него у \d бумаг\): взят у \d \(.*LATE/.test(l)), lines.join('\n'));
+      assert.ok(!w.left.includes('LATE'), 'дозапрос LATE не ждёт');
+      assert.equal(f.asked('LATE'), 1, 'у Yahoo LATE спрошен один раз — в докачке');
+    } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  await okAsync('запасной источник бара D0: Tiingo не ответил в докачке — бумага берётся в дозапросе, список отправлен заново, в отметке LATE в d0Late и d0Tiingo', async () => {
+    const f = await d0Fixture('.selftest-d0tiingo-2', { lateAt: Infinity });
+    const tg = tiingoOf(f, { failFirst: true });
+    f.opts.tiingoToken = 'tt'; f.opts.tiingoFetch = tg.fetchImpl;
+    try {
+      const { value: [ctx, w], lines } = await quiet(async () => {
+        const ctx = await firstBuild(f);
+        return [ctx, await mb.waitD0(f.opts, f.D, ctx, f.clock.at() + 5_000, f.clock)];
+      });
+      assert.ok(!f.sent(0).days.find(d => d.date === f.D).rows.some(r => r.t === 'LATE'), 'в первой отправке LATE нет');
+      assert.ok(w.arrived.includes('LATE') && w.sent >= 1, JSON.stringify(w));
+      assert.ok(f.sent(f.api.calls.morningPuts.length - 1).days.find(d => d.date === f.D).rows.some(r => r.t === 'LATE' && r.main), 'в повторной отправке LATE есть');
+      assert.ok(ctx.d0Late.includes('LATE') && ctx.d0Tiingo.includes('LATE'));
+      assert.ok(lines.some(l => /дозапрос 1: бар D0 у Tiingo .*взят у \d \(.*LATE/.test(l)), lines.join('\n'));
     } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
   });
 
