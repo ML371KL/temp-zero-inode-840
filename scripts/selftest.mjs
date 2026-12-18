@@ -6050,6 +6050,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.ok(f.sent(f.api.calls.morningPuts.length - 1).days.find(d => d.date === f.D).rows.some(r => r.t === 'LATE' && r.main), 'в повторной отправке LATE есть');
       assert.ok(ctx.d0Late.includes('LATE') && ctx.d0Tiingo.includes('LATE'));
       assert.ok(lines.some(l => /дозапрос 1: бар D0 у Tiingo .*взят у \d \(.*LATE/.test(l)), lines.join('\n'));
+      // бумаги, по которым Tiingo ответил определённо (THIN, VANISH — 404), в кругах дозапроса не переспрашиваются; LATE — дважды (сбой, затем бар)
+      assert.equal(tg.calls.filter(u => /\/LATE\//.test(u)).length, 2, tg.calls.join(' '));
+      assert.ok(tg.calls.filter(u => /\/(THIN|VANISH)\//.test(u)).length <= 2, 'отказ Tiingo окончателен на ночь: ' + tg.calls.join(' '));
     } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
   });
 
