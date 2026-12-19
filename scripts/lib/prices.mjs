@@ -338,10 +338,19 @@ export function parseYahooChart(body) {
   const clean = sanitizeSeries(series);
   // Бары, снятые санитайзером как чужие, в пары открытий не попадают: тот же фильтр, что и у ряда
   const kept = new Set(clean.series.map(x => x[0]));
+  // Котировка из меты того же ответа: цена, время (с эпохи, с), объём и минимум основной сессии, прошлое закрытие — из изменения к нему
+  // (regularMarketChangePercent; поля previousClose в ответе chart с period1/period2 нет — проверено 18.12.2026). Ряд без бара дня бывает и
+  // тогда, когда котировка дня уже есть, — из неё запасной бар D0 (lib/d0fill.mjs, d0BarFromQuote). Нет цены или времени — поля нет.
+  const m = r.meta ?? {};
+  const pct = m.regularMarketChangePercent;
+  const quote = Number.isFinite(m.regularMarketPrice) && m.regularMarketPrice > 0 && Number.isFinite(m.regularMarketTime)
+    ? { price: m.regularMarketPrice, time: m.regularMarketTime, volume: Number.isFinite(m.regularMarketVolume) ? m.regularMarketVolume : null,
+        low: Number.isFinite(m.regularMarketDayLow) && m.regularMarketDayLow > 0 ? m.regularMarketDayLow : null,
+        prevClose: Number.isFinite(pct) && pct > -100 ? Math.round(m.regularMarketPrice / (1 + pct / 100) * 1e4) / 1e4 : null } : null;
   return clean.series.length
     ? { series: clean.series, splits, dropped: clean.dropped, exchange: r.meta?.exchangeName ?? null,
         ohlc: [...ohlc].filter(([d]) => kept.has(d)).map(([d, [o, c]]) => [d, o, c]),
-        lows: [...lowOf].filter(([d]) => kept.has(d)) }
+        lows: [...lowOf].filter(([d]) => kept.has(d)), ...(quote ? { quote } : {}) }
     : { missing: true };
 }
 
