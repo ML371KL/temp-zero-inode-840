@@ -1553,7 +1553,7 @@ ok('notify: новая дата подачи даёт одно письмо — 
   const out = notify([mDay(nDay(-2), [mRow('AAA', 3e5)]), day], { counter });
   assert.match(out, /новых утренних списков: 1/);
   assert.equal((out.match(/Инсайдерский радар · утренний список/g) ?? []).length, 1);
-  assert.match(out, new RegExp(`Подачи за \\d\\d\\.\\d\\d · 3 бумаги: оборот от \\$10${NB}млн, скор от 2`));
+  assert.match(out, new RegExp(`Подачи за \\d\\d\\.\\d\\d(?:\\.\\d{4})? · 3 бумаги: оборот от \\$10${NB}млн, скор от 2`));
   assert.match(out, new RegExp(`CCC · .* · скор 4 · \\$2,5${NB}млн · офицер, просадка глубже 30%, ≥\\$1${NB}млн`));
   assert.match(out, new RegExp(`BBB · .* · скор 2 · \\$400${NB}тыс\\. · офицер\\n`));
   assert.match(out, new RegExp(`DDD · .* · скор 2 · \\$50${NB}тыс\\. · просадка глубже 30%\\n`));
@@ -1600,7 +1600,7 @@ ok('notify: в письме не больше десяти строк, оста�
   const out = notify([mDay(nDay(-1), rows)], { dir });
   assert.equal((out.match(/^Q\d\d · /gm) ?? []).length, 10);
   assert.match(out, /и ещё 3 — на панели/);
-  assert.match(out, /Подачи за \d\d\.\d\d · 13 бумаг/);
+  assert.match(out, /Подачи за \d\d\.\d\d(?:\.\d{4})? · 13 бумаг/);
   assert.ok(out.length < 4096);
 });
 ok('notify: --preview печатает образец с оговоркой и не двигает состояние', () => {
@@ -2279,7 +2279,7 @@ ok('notify (П14): пустой день за listFor даёт короткое 
   const out = notify(days, { dir });
   assert.match(out, /новых утренних списков: 1 \(в том числе пустой день\)/);
   assert.match(out, /🔕 Инсайдерский радар · утренний список пуст/);
-  assert.match(out, new RegExp(`Подачи за \\d\\d\\.\\d\\d · основной список без бумаг: оборот от \\$10${NB}млн, скор от 2`));
+  assert.match(out, new RegExp(`Подачи за \\d\\d\\.\\d\\d(?:\\.\\d{4})? · основной список без бумаг: оборот от \\$10${NB}млн, скор от 2`));
   assert.match(out, /Ещё 1 бумага со скором 0–1 — на панели\./);
   assert.match(out, /Счётчик с 05\.11: сделок пока нет\./);
   assert.ok(!/Только заявки на аукционы/.test(out), 'правило исполнения в письме «сигналов нет» не нужно');
@@ -4151,8 +4151,8 @@ rmSync(NTMP, { recursive: true, force: true });
       const W = join(TMP, '..', '.selftest-vps-full');
       rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
       // воркер — закрытый порт: после шага форм попытка встаёт на барах, сюда это не относится
-      // «сегодня» live.mjs — постоянное (LIVE_TODAY): по часам сценарий за 07.12.2026 с 29.12.2026 выходил из окна перечитки ложных праздников
-      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x', LIVE_TODAY: '2026-12-21' });
+      // «сегодня» live.mjs — постоянное (LIVE_TODAY, годны 08–28.12.2026): по часам сценарий за 07.12.2026 с 29.12.2026 выходил из окна перечитки
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x', LIVE_TODAY: '2026-12-09' });
       const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
       try {
         // файл обновлён в 21:30 ET 07.12: дня в нём ещё может не быть — ждём, файл не качаем (один HEAD)
@@ -4215,8 +4215,8 @@ rmSync(NTMP, { recursive: true, force: true });
       process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
       const W = join(TMP, '..', '.selftest-vps-full2');
       rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
-      // «сегодня» live.mjs — постоянное (LIVE_TODAY): по часам сценарий за 07.12.2026 с 29.12.2026 выходил из окна перечитки ложных праздников
-      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x', LIVE_TODAY: '2026-12-21' });
+      // «сегодня» live.mjs — постоянное (LIVE_TODAY, годны 08–28.12.2026): по часам сценарий за 07.12.2026 с 29.12.2026 выходил из окна перечитки
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x', LIVE_TODAY: '2026-12-09' });
       const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
       try {
         // день 07.12 в квартальном файле есть, одна подача не отдаётся (500): день разобран с недобором (partial)
@@ -6028,7 +6028,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   async function d0Fixture(name, { lateAt = 3, pages = null, failPutAt = [], conflictPutAt = [], onAsk = null, botSplit = null, lateQuote = null, lateFailUntil = 0, vanishAt = 2 } = {}) {
     const base = join(ROOT, name), work = join(base, 'vps'), data = join(work, 'repo');
     rmSync(base, { recursive: true, force: true });
-    const days = bizDays('2024-01-02', today), D = days.filter(d => d <= addDaysIso(today, -6)).at(-1), PD = days[days.indexOf(D) - 1];
+    const days = bizDays('2024-01-02', today).filter(d => !isMarketClosed(d)), D = days.filter(d => d <= addDaysIso(today, -6)).at(-1), PD = days[days.indexOf(D) - 1];
     const flat = (upTo, vol = 1e6) => days.filter(d => d <= upTo).map(d => [d, 100, 100, vol]);
     const names = { 444: 'DAYA', 446: 'LATE', 447: 'GONE', 448: 'THIN', 449: 'VANISH' };
     mkdirSync(join(data, 'state'), { recursive: true });
