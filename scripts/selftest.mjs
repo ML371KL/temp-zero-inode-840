@@ -4151,7 +4151,8 @@ rmSync(NTMP, { recursive: true, force: true });
       const W = join(TMP, '..', '.selftest-vps-full');
       rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
       // воркер — закрытый порт: после шага форм попытка встаёт на барах, сюда это не относится
-      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x' });
+      // «сегодня» live.mjs — постоянное (LIVE_TODAY): по часам сценарий за 07.12.2026 с 29.12.2026 выходил из окна перечитки ложных праздников
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x', LIVE_TODAY: '2026-12-21' });
       const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
       try {
         // файл обновлён в 21:30 ET 07.12: дня в нём ещё может не быть — ждём, файл не качаем (один HEAD)
@@ -4214,7 +4215,8 @@ rmSync(NTMP, { recursive: true, force: true });
       process.env.EDGAR_BASE = base; process.env.POLITE_BACKOFF_MS = '2';
       const W = join(TMP, '..', '.selftest-vps-full2');
       rmSync(W, { recursive: true, force: true }); mkdirSync(W, { recursive: true });
-      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x' });
+      // «сегодня» live.mjs — постоянное (LIVE_TODAY): по часам сценарий за 07.12.2026 с 29.12.2026 выходил из окна перечитки ложных праздников
+      const opts = mb.parseArgs(['--state', W, '--data', CT, '--site', join(W, 'site'), '--no-sync', '--no-feed', '--once', '--interval', '1'], { PAPER_URL: 'http://127.0.0.1:9', PAPER_TOKEN: 'x', LIVE_TODAY: '2026-12-21' });
       const fullHits = n0 => hitsJ.slice(n0).filter(h => /full-index/.test(h)).map(h => h.split(' ')[0]);
       try {
         // день 07.12 в квартальном файле есть, одна подача не отдаётся (500): день разобран с недобором (partial)
