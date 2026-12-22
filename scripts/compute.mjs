@@ -28,7 +28,7 @@ import { listDayOf } from './lib/livecal.mjs';
 import { FPI, loadFpiRefs, fpiVerdict, tickersBeforeLaw, fpiStaleWarning } from './lib/fpi.mjs';
 import { buildIntradayRef } from './lib/intraday.mjs';
 import { join } from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, existsSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 function argVal(name, def) { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : def; }
@@ -545,6 +545,13 @@ for (const r of buys) {
   const a = eventDays.get(r.cik) ?? eventDays.set(r.cik, []).get(r.cik);
   if (a.at(-1) !== r.fdate) a.push(r.fdate);
 }
+// Пропал годовой файл сделок за разобранный квартал: сборка идёт дальше (loadAllTrades читает то, что есть), но прошлых покупок в ней нет, и
+// prev = null стоял бы у повторов. Обе сборки читают одну ветку data — сверка списков этого не увидит. Лаг в строки не пишется: без него бот
+// ведёт день без правила качества (ibkr-bot-840, [rule] quality).
+const prevYearFrom = addDaysIso(today, -MORNING.prevMax - 30).slice(0, 4);
+const lostYears = [...new Set((readJson(join(DATA, 'state', 'backfill.json'), {})?.done ?? []).map(q => String(q).slice(0, 4)))]
+  .filter(y => y >= prevYearFrom && !existsSync(join(DATA, 'trades', `${y}.json.gz`)));
+if (lostYears.length) console.log(`[compute] ПРОПАЛИ сделки за ${lostYears.join(', ')}: поле prev неполно, поле lag в список не пишется`);
 for (const r of buys) {
   if (r.fdate < DAY_CUT) continue;
   (dayCand.get(r.fdate) ?? dayCand.set(r.fdate, []).get(r.fdate)).push({
@@ -552,7 +559,7 @@ for (const r of buys) {
     role: r._role, officer: r._officer, common: !isNonCommon(r.sec),
     val: r.val, dd: r._dd, adv: r._adv20 ?? null, px: r._px0 ?? null, at: r.at ?? null,
     drop: r._gate.ok ? null : (r._gate.drop ?? 'x'),
-    prev: prevDays(eventDays.get(r.cik), r.fdate), lag: lagOf(r.tdate, r.fdate),
+    prev: prevDays(eventDays.get(r.cik), r.fdate), lag: lostYears.length ? undefined : lagOf(r.tdate, r.fdate),
     fpi: fpiOf(r),
   });
 }

@@ -1498,6 +1498,14 @@ ok('compute: prev в строках morning.json — прошлый день п�
       if (k !== `${FA}|PRVA`) assert.ok(Number.isInteger(full[k].lag) && full[k].lag >= 1, 'lag ' + k + ': подана позже дня сделки');
       assert.equal(lean[k].lag, full[k].lag, 'lag ' + k + ': --only-morning против полной сборки');
     }
+    // пропал годовой файл сделок за разобранный квартал — prev неполон у обеих сборок сразу: лаг не пишется, бот ведёт день без правила
+    const Y = today.slice(0, 4);
+    writeJson(join(P, 'state', 'backfill.json'), { done: [`${Y}q1`] });
+    run('lost', ['--only-morning']); const lost = rowsOf('lost');
+    assert.deepEqual(Object.keys(lost).sort(), Object.keys(full).sort(), 'список прежний');
+    assert.ok(Object.values(lost).every(r => !('lag' in r) && 'prev' in r), `нет trades/${Y}.json.gz — поля lag нет ни у одной строки`);
+    writeJsonGz(join(P, 'trades', `${Y}.json.gz`), { v: SHARD_VERSION, trades: [], amend: [] });
+    run('back', ['--only-morning']); assert.equal(rowsOf('back')[`${FA}|PRVA`].lag, 0, 'файл на месте — поле снова есть');
   } finally { rmSync(P, { recursive: true, force: true }); }
 });
 
