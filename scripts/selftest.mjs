@@ -1446,7 +1446,7 @@ ok('compute: утренний список, счётчик D+1 и всплеск
 });
 
 // --- повтор (prev) сквозным прогоном: полная сборка и сборка на VPS (--only-morning) на одних данных дают одно и то же поле ---
-ok('compute: prev в строках morning.json — прошлый день подачи эмитента с покупкой от $10 тыс., прошедшей гейты; полная сборка = --only-morning', () => {
+ok('compute: prev в строках morning.json — прошлый день подачи эмитента с покупкой от $10 тыс., прошедшей гейты; полная сборка = --only-morning; то же — lag', () => {
   const P = join(TMP, '..', '.selftest-prev');
   rmSync(P, { recursive: true, force: true });
   mkdirSync(join(P, 'state'), { recursive: true });
@@ -1465,7 +1465,7 @@ ok('compute: prev в строках morning.json — прошлый день п�
       buy('P1', 444, addDaysIso(FA, -10), dir, 20000),                 // прошлое событие PRVA: $20 тыс., прошло гейты
       buy('P2', 444, addDaysIso(FA, -3), ceo, 50000, { fn: { b5: 1 } }), // плановая — гейт отсеивает, не считается
       buy('P3', 444, addDaysIso(FA, -2), ceo, 5000),                   // меньше $10 тыс. — не считается
-      buy('P4', 444, FA, ceo, 150000),
+      buy('P4', 444, FA, ceo, 150000, { tdate: FA }),                  // подана в день сделки: lag 0
       buy('P5', 444, FB, ceo, 150000),
       buy('P6', 555, addDaysIso(FB, -400), dir, 30000),
       buy('P7', 555, addDaysIso(FB, -366), dir, 30000),                // 366 дней — вне окна
@@ -1492,6 +1492,12 @@ ok('compute: prev в строках morning.json — прошлый день п�
     assert.ok(Object.keys(full).length >= 4);
     assert.deepEqual(Object.keys(lean).sort(), Object.keys(full).sort(), 'сборка на VPS видит те же строки');
     for (const k of Object.keys(full)) assert.equal(lean[k].prev, full[k].prev, 'prev ' + k + ': --only-morning против полной сборки');
+    // лаг подачи (поле lag, правило качества бота): 0 — только у покупки, поданной в день сделки; обе сборки — одно и то же
+    assert.equal(full[`${FA}|PRVA`].lag, 0, 'подана в день сделки');
+    for (const k of Object.keys(full)) {
+      if (k !== `${FA}|PRVA`) assert.ok(Number.isInteger(full[k].lag) && full[k].lag >= 1, 'lag ' + k + ': подана позже дня сделки');
+      assert.equal(lean[k].lag, full[k].lag, 'lag ' + k + ': --only-morning против полной сборки');
+    }
   } finally { rmSync(P, { recursive: true, force: true }); }
 });
 
