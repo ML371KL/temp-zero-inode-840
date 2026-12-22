@@ -23,7 +23,7 @@ import { applyGates, isPlanned, isNonCommon, DROP_LABELS, UNITS_TOL } from './li
 import { buildOwnerGroups, isPersonOwner, isFundOnly, topRole, dOwnOf } from './lib/entity.mjs';
 import { buildOwnerHistory, isRoutineCMP, isRegularSeries, inflection } from './lib/routine.mjs';
 import { readOpens, opensOf, nextTradingDay, OPENS_FROM } from './lib/opens.mjs';
-import { MORNING, BREADTH, HEALTH, buildDayFull, tradeResult, summarize, breadth, breadthCounts, prevDays, signalHealth } from './lib/morning.mjs';
+import { MORNING, BREADTH, HEALTH, buildDayFull, tradeResult, summarize, breadth, breadthCounts, prevDays, lagOf, signalHealth } from './lib/morning.mjs';
 import { listDayOf } from './lib/livecal.mjs';
 import { FPI, loadFpiRefs, fpiVerdict, tickersBeforeLaw, fpiStaleWarning } from './lib/fpi.mjs';
 import { buildIntradayRef } from './lib/intraday.mjs';
@@ -552,7 +552,7 @@ for (const r of buys) {
     role: r._role, officer: r._officer, common: !isNonCommon(r.sec),
     val: r.val, dd: r._dd, adv: r._adv20 ?? null, px: r._px0 ?? null, at: r.at ?? null,
     drop: r._gate.ok ? null : (r._gate.drop ?? 'x'),
-    prev: prevDays(eventDays.get(r.cik), r.fdate),
+    prev: prevDays(eventDays.get(r.cik), r.fdate), lag: lagOf(r.tdate, r.fdate),
     fpi: fpiOf(r),
   });
 }

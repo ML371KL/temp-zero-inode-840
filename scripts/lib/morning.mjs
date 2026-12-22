@@ -23,6 +23,8 @@
 //  - цена ≥$5 — закрытие дня подачи D0, оборот — медиана close×volume за 20 баров, заканчивающихся D0
 //    включительно (не меньше 10 баров); D0 — последний торговый день не позже даты подачи.
 
+import { filingLagDays } from './gates.mjs';
+
 export const MORNING = {
   minVal: 1e4,          // сумма покупки (строки), $
   minPx: 5,             // закрытие дня подачи D0 / открытие D+1, $
@@ -70,6 +72,16 @@ export function prevDays(dates, fd, p = MORNING) {
   return d <= p.prevMax ? d : null;
 }
 
+// Лаг подачи события (аудит скора 22.12.2026, audit-840-score-2026-12-22; независимая проверка 23.12.2026): внутри одного скора день D+1
+// сильнее, если покупку подали в день самой сделки (+0,24% к остальным). Отбор и порядок списка от этого НЕ зависят: поле lag строки
+// читает бот (ibkr-bot-840, [rule] quality).
+// lag строки формы — рабочих дней от сделки до подачи: 0 — только когда даты совпадают; сделка в выходной или датой позже подачи
+// (опечатка, 6 событий за 20 лет) — не «в день сделки», а 1. Лаг события — наименьший по строкам, вошедшим в сумму (прошли гейты, от
+// $10 тыс.): «в день сделки» — подана так хотя бы одна из них. У строки лага нет — у события его тоже нет: поле не пишется, бот такой
+// день ведёт без правила.
+export const lagOf = (tdate, fdate) => (tdate === fdate ? 0 : Math.max(1, filingLagDays(tdate, fdate)));
+const eventLag = ok => (ok.every(x => Number.isInteger(x.lag) && x.lag >= 0) ? Math.min(...ok.map(x => x.lag)) : undefined);
+
 // Лучшая роль: офицеры (C, F, O) сильнее директоров (+0,32% против +0,17% в ревизии).
 const ROLE_RANK = { C: 0, F: 1, O: 2, D: 3, T: 4, X: 5 };
 export const bestRole = roles => [...roles].filter(Boolean).sort((a, b) => (ROLE_RANK[a] ?? 9) - (ROLE_RANK[b] ?? 9))[0] ?? 'X';
@@ -106,7 +118,7 @@ export function sessionOf(at) {
 const rnd = (v, k = 4) => Math.round(v * 10 ** k) / 10 ** k;
 
 // rows — ВСЕ покупки одного дня подачи (кроме не-обыкновенных бумаг: common === false):
-//   { cik, t, name, who, role, officer, val, dd, adv, px, at, drop, prev }, drop — причина отсева гейтами (null — прошла);
+//   { cik, t, name, who, role, officer, val, dd, adv, px, at, drop, prev, lag }, drop — причина отсева гейтами (null — прошла);
 //   prev — у события одно на все строки (prevDays), в строку списка переносится как есть; нет поля во входе — нет и в выходе.
 // Событие — эмитент (cik) × день подачи; определения — в шапке файла. Строки, не прошедшие гейты, в сумму и в
 // самую крупную покупку не входят, но офицер и просадка берутся по всем строкам события — как в проверке.
@@ -144,6 +156,7 @@ export function buildDayFull(rows, p = MORNING, { fpiActive = false } = {}) {
     const at = ok.map(x => x.at).filter(Boolean).sort()[0] ?? null;
     const score = scoreOf({ val: mx, officer, dd }, p);
     const foreign = all.some(x => x.fpi);
+    const lag = eventLag(ok);
     if (foreign) fpiTickers.push(lead.t);
     const fpi = foreign && fpiActive;
     out.push({
@@ -152,6 +165,7 @@ export function buildDayFull(rows, p = MORNING, { fpiActive = false } = {}) {
       score, main: score >= p.scoreMin && !fpi, cost: costOf(adv, p),
       tags: tagsOf({ role, officer, dd, val: mx }, p),
       ...(lead.prev !== undefined ? { prev: lead.prev } : {}),
+      ...(lag !== undefined ? { lag } : {}),
       ...(fpi ? { fpi: true } : {}),
     });
   }
