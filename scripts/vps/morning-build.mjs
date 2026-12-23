@@ -307,7 +307,8 @@ async function fallbackD0(opts, ctx, got, syms, d0, where, { lowsNeed = new Set(
 // раз за ночь не спрашиваем: дневные цены у Tiingo готовы к 20:00 ET; в круге дозапроса переспрашиваются только сорвавшиеся (сеть, 5xx).
 // Бумаги сверх лимита вызова (ранг 21+) — решены на ночь: у сборки GitHub их тоже никто не спросит, а сервер, получивший бар, которого
 // у более поздней сборки GitHub нет, дал бы у бота красное (повторное ревью 1, а). Выключатель Tiingo (429, 401/403, сбои сети подряд,
-// срок вызова — lib/d0fill.mjs) действует до конца ночи.
+// срок вызова — lib/d0fill.mjs) действует до конца ночи. SPY и IWM, которых не спросили («сверить не с чем» — в ряду нет и бара накануне),
+// решёнными не считаются: запроса не было, а бар накануне может прийти со следующим ответом Yahoo (ревью #43, п. 3).
 async function tiingoD0(opts, ctx, syms, d0, prev, where) {
   const none = { filled: [], lows: {} };
   const done = (ctx.tiingoDone ??= new Set());
@@ -316,7 +317,7 @@ async function tiingoD0(opts, ctx, syms, d0, prev, where) {
   const r = await fillD0FromTiingo(opts.data, ask, d0, prev, { token: opts.tiingoToken, base: opts.tiingoUrl,
     ...(opts.tiingoFetch ? { fetchImpl: opts.tiingoFetch, pauseMs: 0 } : {}), ...(opts.tiingoP ? { p: opts.tiingoP } : {}) });
   log(`${where}: ${d0FillNote(r, ask.length)}`);
-  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped), ...r.deferred]) done.add(sym);
+  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped).filter(x => !OPENS_BENCH.includes(x)), ...r.deferred]) done.add(sym);
   // Сбои копятся за ночь: бенчмарки переспрашивает каждая попытка, а двум бумагам до netFailOff сбоев подряд в одном вызове не дойти
   ctx.tiingoFails = (ctx.tiingoFails ?? 0) + Object.keys(r.failed).length;
   const off = r.off ?? (ctx.tiingoFails >= D0FILL.nightFailOff ? `${ctx.tiingoFails} сбоев запроса за ночь` : null);
@@ -451,7 +452,8 @@ export async function attempt(opts, day, ctx) {
   // Перекачиваются всегда, даже когда бар за D и открытия за D в копии данных есть: ветка data хранит то, что записал последний прогон
   // GitHub, а он мог идти до закрытия торгов (ночь 17→18.11.2026 — бары 17.11 по состоянию на 15:28). Сборка на сервере идёт после
   // закрытия. have — бары за D в копии уже лежат: если источник не ответил, на последней попытке идём с ними (как до правки), а не
-  // остаёмся без списка.
+  // остаёмся без списка. ctx.spyAnswered — источник этой ночью уже отвечал по SPY, а шаг повторяется, потому что бара дня подачи в ответе не
+  // было: сбой повтора на последней попытке список тоже не отменяет (ревью #43, п. 2).
   if (!st.bench) {
     const store = readOpens(opts.data);
     const have = (lastBar(opts.data, 'SPY') ?? '') >= day && OPENS_BENCH.every(b => opensOf(store, b, day));
@@ -459,15 +461,17 @@ export async function attempt(opts, day, ctx) {
     const r = await fetchBars(opts.workerUrl, opts.token, OPENS_BENCH.map(sym => ({ sym, from })));
     const failed = Object.keys(r.failed);
     const why = failed.length || r.limited ? `бары бенчмарков не получены: ${failed.map(s => `${s} (${r.failed[s]})`).join(', ') || 'лимит'}` : null;
-    if (why && !(have && ctx.lastChance)) return fail(why);
-    if (why) log(`ВНИМАНИЕ (последняя попытка, идём как есть): ${why} — остаются бары из ветки data, они могли быть записаны до закрытия торгов`);
-    else {
+    if (r.got.has('SPY')) ctx.spyAnswered = true;
+    if (why && !(ctx.lastChance && (have || ctx.spyAnswered))) return fail(why);
+    if (why) log(`ВНИМАНИЕ (последняя попытка, идём как есть): ${why} — остаются ${have ? 'бары из ветки data, они могли быть записаны до закрытия торгов' : 'бары, полученные этой ночью раньше'}`);
+    if (r.got.size) {
       const bs = applyBars(opts.data, r.got, { updated: day });
       log('бенчмарки:', JSON.stringify({ ...bs, tail: bs.tail.length }));
       if (bs.tail.length) log(tailNote(bs.tail));
-      // Yahoo ответил рядом без бара дня подачи и у бенчмарков (22.12.2026) — запасной бар тем же шагом, что у бумаг дня, до определения D0
-      await fallbackD0(opts, ctx, r.got, benchLack(opts.data, day), day, 'бенчмарки');
     }
+    // Yahoo ответил рядом без бара дня подачи и у бенчмарков (22.12.2026) — запасной бар тем же шагом, что у бумаг дня, до определения D0; на
+    // последней попытке — и без ответа (остаётся Tiingo), как у бумаг дня
+    await fallbackD0(opts, ctx, r.got, benchLack(opts.data, day), day, 'бенчмарки');
     // Шаг сделан, только когда бар дня подачи есть у обоих; нет — следующая попытка просит их заново (до 22.12.2026 шаг считался сделанным и
     // без бара, и повторы до --until падали на d0Verdict, не спрашивая SPY). Список ждёт только бара SPY — по нему D0; ряд IWM в строки
     // списка не входит, и без его бара список уходит.
