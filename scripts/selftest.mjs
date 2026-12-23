@@ -6483,9 +6483,13 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.deepEqual([f.sent(0).pricesAsOf, f.sent(0).days[0].rows.map(x => x.t), ctx.stage.bench], [f.D, ['DAYA'], false]);
       await quiet(async () => assert.equal((await mb.attempt(f.opts, f.D, ctx)).ok, true));
       assert.deepEqual([f.asked('IWM'), f.asked('SPY')], [2, 2], 'следующая попытка просит бенчмарки снова');
-      f.charts.IWM = () => undefined;                                        // воркер по IWM больше не отвечает
+      const { SPY } = f.charts; f.charts.SPY = f.charts.IWM = () => undefined;                        // воркер по IWM больше не отвечает
+      await quiet(async () => assert.equal((await mb.attempt(f.opts, f.D, ctx)).ok, true, 'повтор ради ряда IWM не ответил — список не ждёт'));
+      f.charts.SPY = SPY;
+      const before = f.asked('IWM');
       const { value: w } = await quiet(() => mb.waitD0(f.opts, f.D, ctx, f.clock.at() + 5_000, f.clock));
       assert.deepEqual([w.sent, w.arrived.includes('LATE')], [1, true], 'LATE пришла, список пересобран и отправлен: ' + JSON.stringify(w));
+      assert.equal(f.asked('IWM'), before, 'дозапрос бумаг бенчмарки не спрашивает');
       // у GitHub день цен верный: тревоги о ценах прошлого дня нет
       f.charts.IWM = () => { const c = chartOf(readPriceCache(gh, 'IWM')); Object.assign(c.chart.result[0].meta, metaOf(f.PD, 100)); return c; };
       const g = await githubBuild(f, gh);
@@ -6498,7 +6502,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   await okAsync('последняя попытка: источник по бенчмаркам не ответил, но раньше этой ночью отвечал — список уходит; не отвечал ни разу — списка нет, как раньше', async () => {
     const dead = f => { for (const b of ['SPY', 'IWM']) f.charts[b] = () => undefined; };
     const stale = (sym, n, D) => metaOf(prevMarketDay(D), 100);
-    const night = async (name, late, { first = () => {}, last = dead, tiingo = null } = {}) => {
+    const night = async (name, late, { first = () => {}, mid = 0, last = dead, tiingo = null } = {}) => {
       const f = await d0Fixture(name, { late });
       try {
         if (tiingo) { f.opts.tiingoToken = 'tt'; f.opts.tiingoFetch = tiingo(f); }
@@ -6506,10 +6510,11 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
         first(f);
         const { value: r1 } = await quiet(() => mb.attempt(f.opts, f.D, ctx));
         assert.equal(r1.ok, false);
+        for (let k = 0; k < mid; k++) await quiet(async () => assert.equal((await mb.attempt(f.opts, f.D, ctx)).ok, false));
         last(f); ctx.lastChance = true;
         const { value: r, lines } = await quiet(() => mb.attempt(f.opts, f.D, ctx));
         const m = r.ok ? f.sent(0) : null;
-        return { why1: r1.why, why: r.why, asOf: m && (m.pricesAsOf === f.D ? 'D' : m.pricesAsOf === f.PD ? 'PD' : m.pricesAsOf), rows: m?.days[0].rows.map(x => x.t).sort(),
+        return { why1: r1.why, why: r.why, asOf: m && (m.pricesAsOf === f.D ? 'D' : m.pricesAsOf === f.PD ? 'PD' : m.pricesAsOf), rows: m?.days[0].rows.map(x => x.t).sort(), un: m?.days[0].unpriced,
           old: lines.filter(l => /СПИСОК ПО ЦЕНАМ ПРОШЛОГО ДНЯ/.test(l)).length, note: lines.filter(l => /последняя попытка, идём как есть\): бары бенчмарков не получены: .*остаются бары, полученные этой ночью раньше/.test(l)).length };
       } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
     };
@@ -6525,7 +6530,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const c = await night('.selftest-d0last-3', (sym, n, D) => (spyLate ? stale(sym, n, D) : null), { last: f => { spyLate = false; f.charts.IWM = () => undefined; } });
     assert.deepEqual([c.why, c.asOf, c.rows, c.old], [undefined, 'D', ['DAYA', 'LATE'], 0]);
     // бар SPY есть, а запрос IWM сорвался: не последняя попытка просит ещё раз (результаты вчерашних сделок — к обоим), последняя идёт
-    const noIwm = f => { f.charts.IWM = () => undefined; };
+    // only — в дне подачи только эти бумаги (в фикстуре есть и те, у кого цены нет никогда)
+    const only = (...syms) => f => { const p = join(f.data, 'trades', 'live.json.gz'), x = readJsonGz(p); writeJsonGz(p, { ...x, trades: x.trades.filter(r => r.fdate !== f.D || syms.includes(r.t)) }); };
+    const noIwm = f => { f.charts.IWM = () => undefined; only('DAYA', 'LATE')(f); };
     const e = await night('.selftest-d0last-7', () => null, { first: noIwm, last: () => {} });
     assert.match(e.why1, /бары бенчмарков не получены: IWM/); assert.deepEqual([e.why, e.asOf, e.note], [undefined, 'D', 1]);
     // воркер в последней попытке молчит, а Tiingo, который до того сбоил, ответил: D0 — день подачи
@@ -6537,6 +6544,56 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     assert.match(n.why, /бары бенчмарков не получены: IWM .*SPY/); assert.equal(n.asOf, null);
     const i = await night('.selftest-d0last-6', stale, { first: f => { f.charts.SPY = () => undefined; } });
     assert.match(i.why, /бары бенчмарков не получены/, 'ответ по одному IWM о дне цен ничего не говорит');
+    // SPY ответил с баром, IWM сорвался, дальше молчат оба: полученный бар SPY не теряется — список по дню подачи, а не по прошлому
+    const k = await night('.selftest-d0last-8', () => null, { first: noIwm });
+    assert.match(k.why1, /бары бенчмарков не получены: IWM/); assert.deepEqual([k.why, k.asOf, k.old, k.note], [undefined, 'D', 0, 1]);
+    // то же, но у SPY бара нет: вместе источник не отвечал ни разу — списка по старым ценам нет, как и раньше
+    const z = await night('.selftest-d0last-9', stale, { first: noIwm });
+    assert.match(z.why, /бары бенчмарков не получены/); assert.equal(z.asOf, null);
+    // список, который идёт только благодаря бару SPY, — лишь полный: без цены у бумаги, которая могла в него войти, бот потерял бы её из списка GitHub
+    const cut = (...syms) => f => { dead(f); for (const x of syms) f.charts[x] = () => undefined; };
+    const h = await night('.selftest-d0last-10', () => null, { first: noIwm, last: cut('DAYA') });
+    assert.match(h.why, /вместе не ответили, а у 1 бумаг дня, которые могли войти в список, нет цены \(DAYA\) — неполный список не отправляю/); assert.equal(h.asOf, null);
+    const h2 = await night('.selftest-d0last-11', (sym, n, D) => (sym === 'DAYA' ? stale(sym, n, D) : null), { first: noIwm });
+    assert.match(h2.why, /нет цены \(DAYA\)/, 'ответила без бара и котировки дня — тоже дыра');
+    const g = await night('.selftest-d0last-12', () => null, { first: f => { noIwm(f); rmSync(join(f.data, 'prices', 'DAYA.csv.gz')); }, last: cut('DAYA') });
+    assert.match(g.why, /нет цены \(DAYA\)/, 'ряда нет — судить не по чему');
+    // бары SPY и IWM пришли в разных попытках: это не бары ветки data, и вместе источник не ответил ни разу
+    let spy = 0;
+    const s2 = await night('.selftest-d0last-13', () => null, { first: f => { const both = { ...f.charts }; noIwm(f); f.charts.SPY = from => { spy++; f.charts.IWM = both.IWM; f.charts.SPY = () => undefined; return both.SPY(from); }; }, mid: 1, last: cut('DAYA') });
+    assert.equal(spy, 1); assert.match(s2.why, /нет цены \(DAYA\)/);
+    const thin = f => { f.charts.IWM = () => undefined; only('DAYA', 'LATE', 'THIN')(f); writePriceCache(f.data, 'THIN', readPriceCache(f.data, 'THIN').map(r => [r[0], r[1], r[2], 4e4])); };
+    const l = await night('.selftest-d0last-14', () => null, { first: thin, last: cut('THIN') });
+    assert.deepEqual([l.why, l.asOf, l.rows, l.un], [undefined, 'D', ['DAYA', 'LATE'], ['THIN']], 'неликвидная ($4 млн в день) в список не вошла бы — он полный');
+    // бумагу взял Tiingo — дыры нет. В сорвавшейся попытке его не спрашивали: 429 на запрос по IWM выключил бы его до конца ночи
+    let asks = 0;
+    const q = await night('.selftest-d0last-15', (sym, n, D) => (sym === 'IWM' ? stale(sym, n, D) : null), { first: f => { f.charts.SPY = () => undefined; only('DAYA', 'LATE')(f); }, last: f => { cut('DAYA')(f); asks = -asks; },
+      tiingo: f => { const tg = tiingoOf(f, { syms: ['SPY', 'IWM', 'DAYA'] }); return u => { asks++; return tg.fetchImpl(u); }; } });
+    assert.deepEqual([q.why, q.asOf, q.rows, asks], [undefined, 'D', ['DAYA', 'LATE'], 3]);
+    // раньше список ушёл бы и так — неполный уходит, как и раньше: источник отвечал по обоим; бары обоих лежали в ветке data
+    const o = await night('.selftest-d0last-16', (sym, n, D) => (sym === 'SPY' && n === 1 ? stale(sym, n, D) : null), { first: only('DAYA', 'LATE'), last: f => { f.charts.IWM = f.charts.DAYA = () => undefined; } });
+    assert.deepEqual([o.why, o.asOf, o.rows], [undefined, 'D', ['LATE']]);
+    const o2 = await night('.selftest-d0last-17', () => null, { first: f => { only('DAYA', 'LATE')(f); applyBars(f.data, new Map(['SPY', 'IWM'].map(b => [b, parseYahooChart(f.charts[b]('2026-01-01'))])), { updated: f.D }); dead(f); }, last: cut('DAYA') });
+    assert.deepEqual([o2.why, o2.asOf, o2.rows], [undefined, 'D', ['LATE']]);
+    // день без покупок: пустой список уходит
+    const v = await night('.selftest-d0last-18', () => null, { first: f => { noIwm(f); only()(f); } });
+    assert.deepEqual([v.why, v.asOf, v.rows], [undefined, 'D', []]);
+  });
+
+  await okAsync('бар SPY пришёл при сбое IWM: повтор просит IWM с прежней даты — котировка после праздника не теряется, Tiingo не нужен', async () => {
+    const f = await d0Fixture('.selftest-d0from-1', { late: (sym, n, D) => (sym === 'IWM' ? metaOf(D, 101) : null) });
+    const tg = tiingoOf(f); f.opts.tiingoToken = 'tt'; f.opts.tiingoFetch = tg.fetchImpl;
+    try {
+      const iwm = f.charts.IWM, ctx = { stage: {}, lastChance: false, summary: null };
+      f.charts.IWM = () => undefined;
+      await quiet(async () => assert.equal((await mb.attempt(f.opts, f.D, ctx)).ok, false));
+      assert.equal(readPriceCache(f.data, 'SPY').at(-1)[0], f.D, 'бар SPY влит, хотя попытка сорвалась');
+      f.charts.IWM = iwm;
+      await quiet(async () => assert.equal((await mb.attempt(f.opts, f.D, ctx)).ok, true));
+      const from = sym => f.api.calls.bars.filter(x => x.sym === sym).map(x => x.from);
+      assert.deepEqual([from('IWM'), from('SPY')], [Array(2).fill(addDaysIso(f.PD, -3)), [addDaysIso(f.PD, -3), addDaysIso(f.D, -3)]]);
+      assert.deepEqual([ctx.d0Quote.includes('IWM'), ctx.stage.bench, tg.calls.filter(u => /\/(SPY|IWM)\//.test(u)).length], [true, true, 0]);
+    } finally { await f.api.close(); rmSync(f.base, { recursive: true, force: true }); }
   });
 
   // Ревью #43, п. 3
@@ -6576,6 +6633,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.match(r.why, /compute \(план докачки\)/);
       assert.deepEqual([ctx.stage.bench, ctx.d0Quote, calls.length, readPriceCache(data, 'SPY').at(-1)[0]], [true, undefined, 0, PD]);
       assert.ok(!lines.some(l => /бенчмарки: бар D0/.test(l)), lines.join('\n'));
+      // источник за ночь не ответил ни разу: последний ли бар SPY — четверг, не узнать, и списка нет, как раньше
+      const { value: r2 } = await quiet(() => mb.attempt({ ...opts, workerUrl: 'http://127.0.0.1:9' }, D, { stage: {}, lastChance: true, summary: null }));
+      assert.match(r2.why, /бары бенчмарков не получены/);
     } finally { await api.close(); rmSync(base, { recursive: true, force: true }); }
   });
 
