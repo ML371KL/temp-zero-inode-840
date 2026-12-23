@@ -38,6 +38,7 @@ export const MASSIVE = {
   // отсевы списка (сделка старше 10 рабочих дней отсеивается). Дыра глубже цену, просадку и минимум сделки не меняет. Списку — не больше
   // четырёх дней и дня сверки: пять запросов уходят сразу, без паузы в минуту.
   window: SIGNAL.tailBars,
+  papersDays: 24,          // календарных дней подачи до дня списка, бумагам которых нужны те же дни (окно с праздниками)
 };
 
 // Состояние источника на запуск: загруженные дни, отметки времени запросов, неудачи, выключатель. wait — ждать, когда исчерпана минута
@@ -157,16 +158,17 @@ function fillSeries(s, days, at, splits, p) {
 
 // Добрать бумагам syms дни, которых не хватает, по день upTo. must — бумаги, у которых день upTo обязателен; min — при скольких бумагах без одного и того
 // же дня он считается пропущенным у источника (доля — p.share от total); splits — сплиты по тикерам (по умолчанию — из копии данных); lowsNeed(день) — Set
-// бумаг, которым нужен минимум дня (по умолчанию — всем). -> null (добирать нечего и не спрашивали) или { days, anchor, asked, why, filled: { тикер:
-// [дни] }, closes: { тикер: закрытие последнего добранного дня }, rejected: { тикер: почему }, lows, off }
-export async function massiveFill(dataDir, src, { syms, upTo, must = [], total = null, min = 1, maxDays = MASSIVE.perMinute - 1, splits = null, lowsNeed = null }) {
+// бумаг, которым нужен минимум дня (по умолчанию — всем); also — бумаги, которым полученные дни тоже добираются, но спрашивать ради них не нужно.
+// -> null (добирать нечего и не спрашивали) или { days, anchor, asked, why, filled: { тикер: [дни] }, closes: { тикер: закрытие последнего добранного
+// дня }, rejected: { тикер: почему }, lows, off }
+export async function massiveFill(dataDir, src, { syms, upTo, must = [], also = [], total = null, min = 1, maxDays = MASSIVE.perMinute - 1, splits = null, lowsNeed = null }) {
   const list = [...new Set([...syms, ...must])];
   const plan = src.off ? null : planDays(dataDir, { syms: list, must: new Set(must), upTo, total: total ?? list.length, min, maxDays }, src.p);
   const got = plan ? await loadDays(src, [plan.anchor, ...plan.days.toReversed()]) : { asked: 0, why: {} };
   // уже загруженные дни — в ряды всякий раз: новый ответ Yahoo с той же дырой стирает добранный бар (mergeSeries)
   const days = [...src.days.keys()].filter(d => d <= upTo).sort(), known = splits ?? readJson(join(dataDir, 'prices', '_splits.json'), {});
   const out = { days: plan?.days ?? [], anchor: plan?.anchor ?? null, ...got, filled: {}, closes: {}, rejected: {}, lows: 0, off: src.off }, lows = {};
-  if (days.length) for (const sym of list) {
+  if (days.length) for (const sym of new Set([...list, ...also])) {
     const s = readPriceCache(dataDir, sym), at = d => src.days.get(d)?.get(massiveKey(sym));
     if (!s?.length) continue;
     const r = fillSeries(s, days, at, known[sym] ?? [], D0FILL);

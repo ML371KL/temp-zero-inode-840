@@ -333,15 +333,16 @@ async function tiingoD0(opts, ctx, syms, d0, prev, where) {
 // Слой 3: сводки рынка Massive (lib/massive.mjs) — бумагам syms все пропущенные дни по day: тем, у кого после котировки и Tiingo нет бара day, и
 // дыры, общие для min бумаг и больше (Yahoo отдал свежий день, а вчерашний пуст). Тот же шаг и с теми же порогами — у сборки GitHub
 // (scripts/prices.mjs). За вызов — не больше пяти запросов и D0FILL.budgetMs, как у Tiingo; дни держатся в памяти до конца ночи, поэтому круги
-// дозапроса лишних запросов не делают. lows — потребности в минимумах дня { тикер формы: [даты сделок] }. -> тикеры, которым бар добран
-async function massiveDays(opts, ctx, syms, day, where, { min = MASSIVE.listMin, lows = {} } = {}) {
-  if (!opts.massiveKey || !syms.length) return [];
+// дозапроса лишних запросов не делают. lows — потребности в минимумах дня { тикер формы: [даты сделок] }; also — бумаги прошлых дней подачи
+// (plan.papers): полученные дни добираются и им, без своих запросов. -> тикеры syms, которым бар добран
+async function massiveDays(opts, ctx, syms, day, where, { min = MASSIVE.listMin, lows = {}, also = [] } = {}) {
+  if (!opts.massiveKey) return [];
   try {
     ctx.massive ??= massiveSource({ key: opts.massiveKey, base: opts.massiveUrl });
-    const r = await massiveFill(opts.data, ctx.massive, { syms, upTo: day, must: syms.filter(sym => !hasBarOn(opts.data, sym, day)), min, lowsNeed: d => d0TradeSyms(lows, d) });
+    const r = await massiveFill(opts.data, ctx.massive, { syms, upTo: day, must: syms.filter(sym => !hasBarOn(opts.data, sym, day)), also, min, lowsNeed: d => d0TradeSyms(lows, d) });
     if (!r) return [];
     log(`${where}: ${massiveNote(r)}`);
-    const filled = Object.keys(r.filled);
+    const filled = syms.filter(sym => r.filled[sym]);
     if (filled.length) ctx.d0Massive = [...new Set([...(ctx.d0Massive ?? []), ...filled])];
     return filled;
   } catch (e) {
@@ -584,7 +585,7 @@ export async function attempt(opts, day, ctx) {
         if (pass === 1) {
           const lack = Object.keys(plan.bars).filter(sym => names.includes(sym) && (r.got.has(sym) || ctx.lastChance) && !hasBarOn(opts.data, sym, plan.d0));
           await fallbackD0(opts, ctx, r.got, lack, plan.d0, 'докачка', { lowsNeed: d0TradeSyms(lowNeeds, plan.d0) });
-          await massiveDays(opts, ctx, [...Object.keys(plan.bars), ...(plan.fresh?.bars ?? [])].filter(sym => couldList(opts.data, sym)), plan.d0, 'докачка', { lows: lowNeeds });
+          await massiveDays(opts, ctx, [...Object.keys(plan.bars), ...(plan.fresh?.bars ?? [])].filter(sym => couldList(opts.data, sym)), plan.d0, 'докачка', { lows: lowNeeds, also: plan.papers });
           // проверка слоя 1 в обычную ночь: у бумаг с баром D0 в ответе котировка после закрытия должна совпадать с баром
           const qv = quoteVsBar(r.got, plan.d0);
           if (qv.total) log(`котировка Yahoo против бара D0: совпала у ${qv.total - qv.off.length} из ${qv.total}`

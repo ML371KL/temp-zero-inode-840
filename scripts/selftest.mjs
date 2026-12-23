@@ -6724,7 +6724,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const days = readPriceCache(f.data, 'SPY').map(r => r[0]), gone = days.slice(days.length - holes);
     for (const t of five) {
       const cut = readPriceCache(f.data, t).filter(r => !gone.includes(r[0])), last = cut.at(-1)[0];
-      writePriceCache(f.data, t, cut);
+      if (t !== 'PRVD') writePriceCache(f.data, t, cut);                  // у бумаги вчерашнего списка бар накануне сохранила вчерашняя сборка GitHub
       f.charts[t] = from => {
         const c = chartOf([...cut, ...(fresh ? [[f.D, 102, 102, 1e6]] : [])].filter(r => r[0] >= from));
         if (!fresh) Object.assign(c.chart.result[0].meta, metaOf(last, 100)); return c;
@@ -6788,13 +6788,16 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
         assert.deepEqual([m.pricesAsOf, m.days[0].rows.map(x => [x.t, x.px, x.main]).sort(), m.days[0].unpriced], [f.D, [['DAYA', 102, true], ['LATE', 102, true]], undefined], name);
         assert.deepEqual([want.length, new Set(want).size, want.includes(f.D)], [holes + (fresh ? 1 : 2), want.length, !fresh], `${name}: ${want}`);
         assert.ok(lines.some(l => /бенчмарки: бары Massive \(пропущены/.test(l)) && !lines.some(l => l.includes('MKEY')), lines.join('\n'));
-        assert.deepEqual([...ctx.d0Massive].sort(), ['DAYA', 'IWM', 'LATE', 'SPY']);
+        assert.deepEqual([...ctx.d0Massive].sort(), ['DAYA', 'IWM', 'LATE', 'SPY'], 'в отметке — бумаги дня и бенчмарки, без вчерашних');
         for (const t of ['SPY', 'DAYA', 'LATE']) assert.deepEqual(readPriceCache(f.data, t).slice(-1 - holes).map(x => x[0]), readPriceCache(f.data, 'SPY').slice(-1 - holes).map(x => x[0]), `${name}: ${t} без дыр`);
         if (holes) assert.ok(readPriceCache(f.data, 'DAYA').some(x => x[0] === f.PD && x[1] === 88), 'бар дня покупки на месте');
         const { readLows } = await import('./lib/prices.mjs');
         const g = await githubBuild(f, gh, { env: f.on });
         for (const d of [f.data, gh]) assert.deepEqual([readLows(d).get(`DAYA|${f.PD}`)?.[0], readLows(d).get(`LATE|${f.D}`)?.[0], readLows(d).has(`DAYA|${f.D}`), readLows(d).has(`SPY|${f.PD}`)], holes ? [86, undefined, false, false] : [undefined, 101, false, false], `${name}: минимум — только дню покупки`);
         assert.deepEqual([g.list.days, g.list.pricesAsOf], [m.days, f.D], `${name}: сервер и GitHub равны целиком`);
+        // D0 вчерашнего списка — добранный день: его бумаги получают тот же день, а не уходят в «без цены»
+        assert.deepEqual([m.days[1].date, m.days[1].rows.map(x => [x.t, x.px]), m.days[1].unpriced], [f.PD, [['PRVD', 100]], undefined], `${name}: вчерашний список`);
+        for (const d of [f.data, gh]) assert.equal(readPriceCache(d, 'PRVD').some(x => x[0] === f.PD), true, name);
         assert.deepEqual(f.calls.slice(want.length).sort(), [...want].sort(), 'GitHub спросил те же дни'); assert.ok(!g.out.includes('MKEY'));
       } finally { await f.close(); }
     }

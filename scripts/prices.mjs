@@ -265,10 +265,11 @@ async function fillD0(need, d0, prev, { d0Trades = new Set(), where = '' } = {})
 const MASSIVE_KEY = massiveListKey(process.env, m => console.log(`[prices] ${m}`));
 const massive = MASSIVE_KEY ? massiveSource({ key: MASSIVE_KEY, base: process.env.MASSIVE_URL || MASSIVE.base, wait: true }) : null;
 // Бумагам syms — пропущенные дни по day из сводок Massive; не отдано — один повтор через минуту (лимит — на аккаунт, 5 запросов в минуту).
-// tradesOn(день) — бумаги со сделкой в этот день: им нужен минимум дня
-async function massiveDays(syms, day, { min = MASSIVE.listMin, where = '', tradesOn = () => new Set() } = {}) {
-  for (let round = 1; massive && syms.length && round <= 2; round++) {
-    const r = await massiveFill(DATA, massive, { syms, upTo: day, must: syms.filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === day)), min, splits, lowsNeed: tradesOn });
+// tradesOn(день) — бумаги со сделкой в этот день: им нужен минимум дня; also — бумаги прошлых дней подачи: полученные дни добираются и им — иначе D0
+// их списка по SPY становится добранным днём, а у них самих его нет (ряд замещён ответом с дырой)
+async function massiveDays(syms, day, { min = MASSIVE.listMin, where = '', tradesOn = () => new Set(), also = [] } = {}) {
+  for (let round = 1; massive && round <= 2; round++) {
+    const r = await massiveFill(DATA, massive, { syms, upTo: day, must: syms.filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === day)), also, min, splits, lowsNeed: tradesOn });
     if (!r) return;
     console.log(`[prices] ${where}${round > 1 ? 'повтор: ' : ''}${massiveNote(r)}`);
     if (!Object.keys(r.why).length || r.off || round === 2) return;
@@ -293,18 +294,19 @@ if (MODE === 'daily' && !OPENS_ONLY) {
     const d0 = iD > 0 && spyS[iD][0] >= addDaysIso(fd, -4) ? spyS[iD][0] : null;
     if (d0 && openBarDay(nowMs()) !== d0) {
       const prev = spyS[iD - 1][0];
-      const day = new Set(), tradesOn = new Map();   // бумаги дня; дата сделки -> бумаги (минимум дня сделки нужен гейту «скидка к рынку»)
+      const day = new Set(), past = new Set(), tradesOn = new Map();   // бумаги дня и прошлых дней; дата сделки -> бумаги дня (минимум — гейту «скидка к рынку»)
       for (const r of trades) {
-        if (r.code !== 'P' || r.fdate !== fd || !(r.val >= MORNING.minVal) || isNonCommon(r.sec)) continue;
+        if (r.code !== 'P' || r.fdate > fd || r.fdate < addDaysIso(fd, -MASSIVE.papersDays) || !(r.val >= MORNING.minVal) || isNonCommon(r.sec)) continue;
         if (issuerCategory(r, ref, symRanges) === 'otc') continue;
         for (const x of [resolveTicker(r, ref), ...classFetchTickers(r, ref, symRanges)]) if (plausibleTicker(x)) {
+          if (r.fdate !== fd) { past.add(x); continue; }
           day.add(x);
           (tradesOn.get(r.tdate) ?? tradesOn.set(r.tdate, new Set()).get(r.tdate)).add(x);
         }
       }
       const need = [...day].filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === d0));
       if (need.length) await fillD0(need, d0, prev, { d0Trades: tradesOn.get(d0) });
-      await massiveDays([...day].filter(t => couldList(DATA, t)), d0, { tradesOn: d => tradesOn.get(d) ?? new Set() });
+      await massiveDays([...day].filter(t => couldList(DATA, t)), d0, { tradesOn: d => tradesOn.get(d) ?? new Set(), also: past });
     }
   } catch (e) {
     // аннотация GitHub Actions: сбой видно в сводке прогона, а не только в журнале шага (повторное ревью 1, б)
