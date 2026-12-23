@@ -246,7 +246,11 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
       return fail(`источник цен ответил только по ${(share * 100).toFixed(1)}% вселенной${r.limited ? ' (воркер ответил лимитом)' : ''}${transient.length ? `; не получены: ${transient.slice(0, 8).join(', ')}${transient.length > 8 ? '…' : ''}` : ''}`);
     }
     if (share < REF.freshShare) log('ВНИМАНИЕ (последняя попытка, идём как есть): бумаги без свежего бара в справочник не попадут и сигнала не дадут');
-    ctx.partial = share < REF.freshShare;
+    // Источник ответил, но без бара asOf сразу у многих (22.12.2026; обычно он есть у 99,6% вселенной) — это опоздание Yahoo, а не остановка
+    // торгов. Раньше такой ночью шаг останавливала проверка SPY выше; теперь бар SPY может быть запасным (lib/d0fill.mjs, из ветки data).
+    // Бумаг меньше порога — расчёт не начинаем; больше, но не все — справочник неполный, утренний запуск его пересоберёт.
+    if (ctx.fresh < opts.minTickers) return fail(`свежий бар ${asOf} только у ${ctx.fresh} из ${names.length} бумаг: источник цен день ещё не отдал`);
+    ctx.partial = Math.min(share, ctx.fresh / names.length) < REF.freshShare;
     st.bars = true;
   }
   if (!st.built) {

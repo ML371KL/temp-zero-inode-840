@@ -7452,6 +7452,43 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     assert.equal(ir.closedOnly({ series: [['2026-11-19', 1, 1, 1], ['2026-11-20', 2, 2, 2]], ohlc: [['2026-11-19', 1, 1], ['2026-11-20', 2, 2]], lows: [['2026-11-19', 1], ['2026-11-20', 2]] }, '2026-11-19', nyToMs('2026-11-20T23:52')).series.length, 1, 'бары позже asOf срезаются и после закрытия');
   });
 
+  // Ночь 22.12.2026: бар asOf у SPY и IWM в ветке data — запасной (lib/d0fill.mjs), а Yahoo день ещё не отдал почти никому. До запасного бара
+  // шаг останавливался на проверке SPY, и справочник собирал утренний запуск; полупустой справочник не должен ему помешать
+  await okAsync('контур B: Yahoo опоздал с баром asOf у многих — справочник помечен неполным и утром пересобирается; бумаг меньше порога — не собирается вовсе', async () => {
+    const base = join(ROOT, '.selftest-intraday4'), state = join(base, 'state'), data = join(state, 'build', 'repo');
+    rmSync(base, { recursive: true, force: true });
+    for (const d of ['trades', 'reference', 'prices', 'state']) cpSync(join(TMP, d), join(data, d), { recursive: true });
+    let day = nyWall(Date.now()).slice(0, 10); while (isMarketClosed(day)) day = addDaysIso(day, 1);
+    const nowIso = new Date(nyToMs(`${day}T07:00`)).toISOString(), asOf = prevMarketDay(day), before = prevMarketDay(asOf);
+    const syms = ['LIVA', 'LIVB', 'LIVC'], ser = to => bizDays('2024-01-02', to).filter(d => !isMarketClosed(d)).map(d => [d, 60, 60, 1e6]);
+    const tk = readJson(join(data, 'reference', 'tickers.json'));
+    writeJson(join(data, 'reference', 'tickers.json'), { ...tk, 223: { ...tk[222], ticker: 'LIVB' }, 224: { ...tk[222], ticker: 'LIVC' } });
+    const quarters = []; for (let y = 2016; y <= 2027; y++) for (let q = 1; q <= 4; q++) quarters.push(`${y}q${q}`);
+    writeJson(join(data, 'reference', 'first-form.json'), { v: 1, quarters, first: {} });
+    writeJson(join(data, 'reference', 'fpi-forms.json'), { v: 1, asOf, filled: [], fillDone: true, ciks: {} });
+    writeJsonGz(join(data, 'reference', 'symbol-ranges.json.gz'), Object.fromEntries(syms.map(t => [t, [[1, '2015-01-02', '2099-12-31']]])));
+    writeJson(join(data, 'state', 'live.json'), { ...readJson(join(data, 'state', 'live.json'), {}), lastDay: prevSecDay(day) });
+    for (const b of ['SPY', 'IWM']) writePriceCache(data, b, [...bizDays('2015-01-01', before).filter(d => !isMarketClosed(d)).map(d => [d, 100, 100, 1e6]), [asOf, 101, 101, 1e6]]);
+    for (const t of syms) writePriceCache(data, t, ser(before));
+    let fresh = ['LIVA'];
+    const api = await fakeWorker({ charts: Object.fromEntries(['SPY', 'IWM', ...syms].map(t => [t, from => chartOf((syms.includes(t) ? ser(fresh.includes(t) ? asOf : before) : ser(before).map(r => [r[0], 100, 100, 1e6])).filter(r => r[0] >= from))])) });
+    const file = join(state, 'ref', `${day}.json`), run = min => ir.main(['--state', state, '--no-sync', '--once', '--now', nowIso, '--min-tickers', min, '--no-forms-from'], { PAPER_URL: api.base, PAPER_TOKEN: 'tok' });
+    const lines = [], orig = console.log;
+    try {
+      console.log = (...x) => { lines.push(x.join(' ')); };
+      assert.equal(await run('2'), 1); assert.equal(existsSync(file), false, 'свежий бар у одной бумаги при пороге две — расчёт не начинается');
+      assert.ok(lines.some(l => l.includes(`свежий бар ${asOf} только у 1 из 3 бумаг`)), lines.join('\n'));
+      assert.equal(await run('1'), 0, lines.join('\n'));
+      let ref = readJson(file);
+      assert.deepEqual([ref.n, ref.partial, ref.asOf], [1, true, asOf], 'в работе, но помечен неполным');
+      assert.equal(ir.refReady(ref, { asOf, forDay: day }), false);
+      fresh = syms;                                                          // утром Yahoo отдал день
+      assert.equal(await run('1'), 0); ref = readJson(file);
+      assert.deepEqual([ref.n, ref.partial], [3, undefined], 'утренний запуск пересобрал справочник целиком');
+      assert.equal(ir.refReady(ref, { asOf, forDay: day }), true);
+    } finally { console.log = orig; await api.close(); rmSync(base, { recursive: true, force: true }); }
+  });
+
   // Жёсткий срок утреннего справочника (независимая проверка 22.11.2026): расчёт до 3 ГБ не должен прийтись на старт дня бота
   await okAsync('контур B: утренний справочник — расчёт не начинается позже 08:05 ET (выход с ошибкой, к источнику цен не ходим), начатый снимается в 08:15; ночной запуск сроков не знает', async () => {
     assert.equal(ir.morningDeadlines(nyToMs('2026-11-23T23:52')), null, 'ночной запуск');
