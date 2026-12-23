@@ -31,7 +31,8 @@ export const MASSIVE = {
   minuteMs: 61000,
   timeoutMs: 20000,        // сводка — 1,4 МБ
   budgetMs: D0FILL.budgetMs,   // весь вызов — как у Tiingo: список уходит до 22:20 ET, к вечернему плану бота
-  failOff: 6,              // столько неудач за запуск — больше не спрашиваем
+  failOff: 6,              // столько неудач подряд — дальше одна попытка раз в coolMs: сводка могла опоздать, а сбой — пройти
+  coolMs: 10 * 60e3,
   share: 0.03,             // дня нет больше чем у этой доли бумаг — опоздал источник; остановленных и снятых с торгов — 0,2–0,4%
   listMin: 3,              // у бумаг дня списка (их 20–40) — ещё и не меньше чем у стольких: одна остановленная — не опоздание
   // Окно, в котором ищутся дыры, и потолок дней: столько последних баров хранит справочник контура B (SIGNAL.tailBars) и столько же смотрят
@@ -44,7 +45,7 @@ export const MASSIVE = {
 // Состояние источника на запуск: загруженные дни, отметки времени запросов, неудачи, выключатель. wait — ждать, когда исчерпана минута
 export const massiveSource = ({ key, base = MASSIVE.base, wait = false, fetchImpl = fetch, nowFn = Date.now,
   sleep = ms => new Promise(r => setTimeout(r, ms)), p = MASSIVE }) => ({ key: String(key ?? '').trim(), base: base.replace(/\/$/, ''), wait, fetchImpl, nowFn, sleep, p,
-  days: new Map(), stamps: [], fails: 0, off: null });
+  days: new Map(), stamps: [], fails: 0, off: null, restMs: 0 });
 
 // Ключ слоя списка: выключатель MASSIVE_LIST=1 (у сервера — строка в env, у GitHub — переменная репозитория) отдельно от ключа, который у
 // юнита может быть уже заведён ради справочника контура B
@@ -104,10 +105,11 @@ async function loadDays(src, days) {
     if (left <= 0) { out.why[d] = `срок вызова ${Math.round(p.budgetMs / 1000)} с исчерпан`; break; }
     src.stamps.push(src.nowFn()); out.asked++;
     const r = await fetchDay(src, d, Math.min(p.timeoutMs, left));
-    if (r.rows) { src.days.set(d, r.rows); continue; }
+    if (r.rows) { src.days.set(d, r.rows); src.fails = 0; continue; }
     out.why[d] = r.why;
-    if (r.off || ++src.fails >= p.failOff) src.off = r.off ? r.why : `${src.fails} неудач за запуск`;
-    if (r.stop || src.off) break;
+    if (r.off) src.off = r.why;
+    else if (++src.fails >= p.failOff) src.restMs = src.nowFn() + p.coolMs;
+    if (r.stop || src.off || src.restMs > src.nowFn()) break;
   }
   return out;
 }
@@ -163,21 +165,22 @@ function fillSeries(s, days, at, splits, p) {
 // дня }, rejected: { тикер: почему }, lows, off }
 export async function massiveFill(dataDir, src, { syms, upTo, must = [], also = [], total = null, min = 1, maxDays = MASSIVE.perMinute - 1, splits = null, lowsNeed = null }) {
   const list = [...new Set([...syms, ...must])];
-  const plan = src.off ? null : planDays(dataDir, { syms: list, must: new Set(must), upTo, total: total ?? list.length, min, maxDays }, src.p);
+  const plan = src.off || src.restMs > src.nowFn() ? null : planDays(dataDir, { syms: list, must: new Set(must), upTo, total: total ?? list.length, min, maxDays }, src.p);
   const got = plan ? await loadDays(src, [plan.anchor, ...plan.days.toReversed()]) : { asked: 0, why: {} };
   // уже загруженные дни — в ряды всякий раз: новый ответ Yahoo с той же дырой стирает добранный бар (mergeSeries)
   const days = [...src.days.keys()].filter(d => d <= upTo).sort(), known = splits ?? readJson(join(dataDir, 'prices', '_splits.json'), {});
-  const out = { days: plan?.days ?? [], anchor: plan?.anchor ?? null, ...got, filled: {}, closes: {}, rejected: {}, lows: 0, off: src.off }, lows = {};
+  const out = { days: plan?.days ?? [], anchor: plan?.anchor ?? null, ...got, filled: {}, closes: {}, rejected: {}, lows: 0, off: src.off, rest: src.restMs > src.nowFn() ? src.fails : 0 }, lows = {};
   if (days.length) for (const sym of new Set([...list, ...also])) {
     const s = readPriceCache(dataDir, sym), at = d => src.days.get(d)?.get(massiveKey(sym));
     if (!s?.length) continue;
     const r = fillSeries(s, days, at, known[sym] ?? [], D0FILL);
     if (r.why) out.rejected[sym] = r.why;
     if (r.filled.length) { writePriceCache(dataDir, sym, r.series); out.filled[sym] = r.filled; out.closes[sym] = r.series.find(x => x[0] === r.filled.at(-1))[1]; }
-    // минимум — и бумаге, у которой запасной бар пропущенного дня уже лежал (от прогона GitHub, без минимума), если это тот же бар
+    // минимум — и бумаге, у которой запасной бар пропущенного дня уже лежал (от прогона GitHub, без минимума), если это тот же бар; за день сверки
+    // — нет: он первый из загруженных, минимума накануне при нём не было бы
     for (const d of days) {
       const row = at(d), bar = r.series.find(x => x[0] === d);
-      if (row?.[1] && bar && d !== out.anchor && Math.abs(row[0] / bar[1] - 1) <= D0FILL.prevTol) (lows[d] ??= {})[sym] = [row[1], src.days.get(prevMarketDay(d))?.get(massiveKey(sym))?.[1] ?? null];
+      if (row?.[1] && bar && (r.filled.includes(d) || src.days.has(prevMarketDay(d))) && Math.abs(row[0] / bar[1] - 1) <= D0FILL.prevTol) (lows[d] ??= {})[sym] = [row[1], src.days.get(prevMarketDay(d))?.get(massiveKey(sym))?.[1] ?? null];
     }
   }
   for (const [d, m] of Object.entries(lows)) out.lows += applyD0Lows(dataDir, d, prevMarketDay(d), m, lowsNeed ? lowsNeed(d) : new Set(Object.keys(m)), known);
@@ -192,5 +195,5 @@ export function massiveNote(r) {
     + (got.length ? `${[...byDay].sort().map(([d, n]) => `${d} — у ${n}`).join(', ')} (${some(got, 6, t => `${t} ${r.closes[t]}`)})` : 'не взяты ни у кого')
     + (rej.length ? `; не взят у ${rej.length} (${rej.slice(0, 4).map(([t, w]) => `${t}: ${w}`).join('; ')}${rej.length > 4 ? '…' : ''})` : '')
     + (why.length ? `; не получены ${why.map(([d, w]) => `${d} — ${w}`).join(', ')}` : '')
-    + (r.off ? `; до конца запуска не спрашиваю: ${r.off}` : '');
+    + (r.off ? `; до конца запуска не спрашиваю: ${r.off}` : r.rest ? `; ${r.rest} неудач подряд — следующая попытка через ${MASSIVE.coolMs / 60e3} минут` : '');
 }

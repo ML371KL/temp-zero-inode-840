@@ -616,8 +616,13 @@ export async function attempt(opts, day, ctx) {
   // А когда список GitHub за день по ценам этого же дня уже на странице, свой не нужен и полным: без ответа источника у бумаги нет минимумов
   // дня сделки, ряд мог отстать на недели, и гейты снимают покупку молча — в «без цены» её нет (третье ревью #43, п. 1). Список GitHub по
   // ценам прошлого дня (D0 — по SPY, а бара SPY ему не досталось) не в счёт: наш лучше.
+  // То же — когда бара SPY за день у сервера нет и список вышел по ценам прошлого дня, а GitHub цены дня получил (Massive включён или ответил только
+  // ему): два списка бот пересёк бы, и из плана выпали бы все бумаги, которых сервер не оценил.
+  const oldPrices = benchLack(opts.data, day).includes('SPY');
+  if ((ctx.benchApart || oldPrices) && !st.published) {
+    if (await githubBuilt(opts, day, fetch, { pricesOf: day }) === true) return fail(`${oldPrices ? `бара SPY за ${day} нет` : 'SPY и IWM этой ночью вместе не ответили'}, а список GitHub за день уже собран — бот берёт его целиком, свой не отправляю`);
+  }
   if (ctx.benchApart && !st.published) {
-    if (await githubBuilt(opts, day, fetch, { pricesOf: day }) === true) return fail('SPY и IWM этой ночью вместе не ответили, а список GitHub за день уже собран — бот берёт его целиком, свой не отправляю');
     const holes = ctx.unpricedD0.filter(sym => couldList(opts.data, sym));
     if (holes.length) return fail(`SPY и IWM этой ночью вместе не ответили, а у ${holes.length} бумаг дня, которые могли войти в список, нет цены (${holes.slice(0, 8).join(', ')}${holes.length > 8 ? '…' : ''}) — неполный список не отправляю`);
   }

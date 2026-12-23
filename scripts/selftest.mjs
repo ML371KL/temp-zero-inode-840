@@ -3096,10 +3096,12 @@ await okAsync('Massive: 5 запросов в минуту, срок вызов�
     src.tick(MASSIVE.minuteMs); await massiveFill(dir, src, bench); assert.deepEqual([s.calls.length, top()], [4, D]);
     seed(); s = massiveStub(['SPY', 'IWM'], row, { [D]: 403 }); r = await massiveFill(dir, massiveTest(s), bench);
     assert.deepEqual([top(), Object.keys(r.why)], ['2026-12-22', [D]]);
-    // шесть неудач за запуск — выключатель
+    // шесть неудач подряд — дальше одна попытка раз в десять минут; источник ожил — работает как прежде
     seed(); s = massiveStub(['SPY', 'IWM'], row, { '*': 503 }); src = massiveTest(s);
     for (let i = 0; i < 9; i++) { await massiveFill(dir, src, bench); src.tick(120e3); }
-    assert.deepEqual([s.calls.length, src.off], [MASSIVE.failOff, '6 неудач за запуск']);
+    assert.deepEqual([s.calls.length, src.off, src.fails], [MASSIVE.failOff, null, 6]);
+    src.tick(MASSIVE.coolMs); r = await massiveFill(dir, src, bench); assert.equal(s.calls.length, 7); assert.match(massiveNote(r), /7 неудач подряд — следующая попытка через 10 минут/);
+    src.fetchImpl = massiveStub(['SPY', 'IWM'], row).fetchImpl; src.tick(MASSIVE.coolMs); await massiveFill(dir, src, bench); assert.deepEqual([top(), src.fails], [D, 0]);
     // висящий ответ обрывает таймаут запроса
     seed(); src = massiveTest({ fetchImpl: (u, init) => new Promise((_, rej) => { const keep = setTimeout(() => {}, 5000); init.signal.addEventListener('abort', () => { clearTimeout(keep); rej(init.signal.reason); }); }) }, { p: { ...MASSIVE, timeoutMs: 1000 } });
     r = await massiveFill(dir, src, bench); assert.match(massiveNote(r), /нет ответа за 1 с/);
@@ -6872,6 +6874,12 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     // бара SPY нет всю ночь, в последней попытке воркер молчит: список по ценам прошлого дня с ясной строкой
     const a = await night('.selftest-d0last-1', stale);
     assert.match(a.why1, /бара SPY за/); assert.deepEqual([a.why, a.asOf, a.old, a.note], [undefined, 'PD', 1, 1]);
+    // то же, а список GitHub по ценам дня уже на странице (бар SPY достался только ему): свой по старым ценам не отправляем — бот пересёк бы списки; у GitHub цены
+    // тоже прошлого дня — отправляем, как раньше
+    const ag = await night('.selftest-d0last-24', stale, { pages: () => ({}) });
+    assert.match(ag.why, /бара SPY за .* нет, а список GitHub за день уже собран/); assert.equal(ag.asOf, null);
+    const ap = await night('.selftest-d0last-25', stale, { pages: f => ({ pricesAsOf: f.PD }) });
+    assert.deepEqual([ap.why, ap.asOf], [undefined, 'PD']);
     // бар SPY есть, нет только у IWM, повтор — из-за LATE: список по ценам дня подачи, без строки о прошлом дне
     let late1;
     const b = await night('.selftest-d0last-2', (sym, n, D) => (sym === 'IWM' ? stale(sym, n, D) : null), { first: f => { late1 = f.charts.LATE; f.charts.LATE = () => undefined; }, last: f => { f.charts.LATE = late1; dead(f); } });
@@ -8153,7 +8161,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       return { out, asked };
     };
     const base = await night(null);
-    for (const [over, n] of [[401, 1], [403, 6], [429, 6], [503, 6], [() => { throw new TypeError('fetch failed'); }, 6], [j => ({ ...j, results: j.results.slice(0, 9000) }), 6], [() => ({ status: 'OK', resultsCount: 0 }), 6]]) {
+    for (const [over, n] of [[401, 1], [403, 13], [429, 12], [503, 12], [() => { throw new TypeError('fetch failed'); }, 12], [j => ({ ...j, results: j.results.slice(0, 9000) }), 13], [() => ({ status: 'OK', resultsCount: 0 }), 13]]) {
       const x = await night({ '*': over }); assert.deepEqual(x.out, base.out, String(over)); assert.equal(x.asked, n, String(over));
     }
     // дыра на вчерашнем, а Massive отказал: справочник собирается сразу, с дырой, как раньше
