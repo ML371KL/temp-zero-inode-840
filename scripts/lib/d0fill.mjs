@@ -244,12 +244,13 @@ export function d0FillNote(r, asked) {
 
 // Минимум дня D0 из запасного источника — в слой lows (тот же вид, что у applyLows: «тикер, дата, минимум, минимум накануне»), только у
 // бумаг need — со сделкой в день D0 (у остальных гейт «скидка к рынку» на D0 не смотрит). lows — { тикер: [минимум D0, минимум D−1|null] }
-// из fillD0FromQuotes / fillD0FromTiingo. Номинальная шкала: сплита в D0 нет (проверено при взятии бара). -> число дописанных строк
-export function applyD0Lows(dataDir, d0, prevDay, lows, need) {
+// из fillD0FromQuotes / fillD0FromTiingo. Номинальная шкала: сплита в D0 нет (проверено при взятии бара); сплит после d0 (день из дыры внутри ряда,
+// lib/massive.mjs) учитывают splits — { тикер: [[дата, коэффициент]] } сверх известных копии данных. -> число дописанных строк
+export function applyD0Lows(dataDir, d0, prevDay, lows, need, splits = {}) {
   const got = new Map(), needs = {};
   for (const [sym, [lo, plo]] of Object.entries(lows ?? {})) {
     if (!need?.has(sym) || !(lo > 0)) continue;
-    got.set(sym, { lows: [...(plo > 0 ? [[prevDay, plo]] : []), [d0, lo]], splits: [] });
+    got.set(sym, { lows: [...(plo > 0 ? [[prevDay, plo]] : []), [d0, lo]], splits: splits[sym] ?? [] });
     needs[sym] = [d0];
   }
   return got.size ? applyLows(dataDir, got, needs) : 0;

@@ -16,6 +16,7 @@ import {
 } from './lib/prices.mjs';
 import { barsFrom, fetchBars, applyBars } from './lib/bars.mjs';
 import { d0BarFromTiingo, fillD0FromTiingo, tiingoSymbol, d0FillNote, d0BarFromQuote, fillD0FromQuotes, quoteVsBar, quoteFillNote, applyD0Lows, benchLack, D0FILL } from './lib/d0fill.mjs';
+import { MASSIVE, massiveSource, massiveFill, massiveNote, massiveListKey, massiveKey, parseMassiveDay } from './lib/massive.mjs';
 import { prevMarketDay } from './lib/intraday.mjs';
 import { isSecClosed, isMarketClosed } from './lib/calendar.mjs';
 import * as buildCalendar from './lib/calendar.mjs';
@@ -2896,6 +2897,209 @@ await okAsync('бар D0 у Tiingo, ревью 1 находка 1: висящи�
     const lows = readLows(dir);
     assert.deepEqual([lows.get(`A1|${D}`), lows.has(`A2|${D}`)], [[9.9, 9.8], false], 'минимум D0 и накануне — у A1, у A2 (сделки в D0 нет) — нет');
     assert.equal(applyD0Lows(dir, D, PD, r.lows, new Set(['A1'])), 0, 'повтор строку не удваивает');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- Massive — последний запасной источник (задание 23.12.2026, scripts/lib/massive.mjs) ----------
+// Подставной Massive: сводка дня — 10 000 посторонних бумаг и бумаги syms (rowOf(день, символ) -> [закрытие, минимум, объём] или null). over — по дню или '*':
+// код HTTP либо функция (сводка, день, номер запроса) -> другая сводка или Response. calls — спрошенные дни; ключ и адрес сверяются здесь же
+const M_FILL = Array.from({ length: 10000 }, (_, i) => ({ T: `ZZ${i}`, v: 1.5, c: 1, l: 1 }));
+const massiveStub = (syms, rowOf, over = {}) => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const u = new URL(String(url)), day = u.pathname.split('/').at(-1);
+    calls.push(day);
+    assert.deepEqual([u.pathname, u.search, init.headers.Authorization], [`/v2/aggs/grouped/locale/us/market/stocks/${day}`, '?adjusted=true', 'Bearer MKEY'], 'ключ — в заголовке, в адресе его нет');
+    const o = over[day] ?? over['*'];
+    if (typeof o === 'number') return new Response('{"message":"MKEY"}', { status: o });
+    let j = { status: 'OK', results: [...syms.flatMap(T => { const r = rowOf(day, T); return r ? [{ T, c: r[0], l: r[1], v: r[2], t: nyToMs(`${day}T20:00`) }] : []; }), ...M_FILL] };
+    if (o) j = await o(j, day, calls.length);
+    return j instanceof Response ? j : new Response(JSON.stringify(j), { status: 200 });
+  };
+  return { calls, fetchImpl };
+};
+// Источник с часами теста: паузы не ждут, а двигают часы и записываются в slept
+const massiveTest = (stub, extra = {}) => {
+  let t = 1e6; const slept = [];
+  return Object.assign(massiveSource({ key: 'MKEY', fetchImpl: stub.fetchImpl, nowFn: () => t, sleep: async ms => { slept.push(ms); t += ms; }, ...extra }), { slept, tick: ms => { t += ms; } });
+};
+
+ok('Massive: годность дня решают строки — DELAYED годен, 9 000 строк, день без SPY или IWM, пустой ответ и сводка за другой день — нет; битая строка портит только свою бумагу', () => {
+  const D = '2026-12-22', t = nyToMs(`${D}T20:00`), row = (T, c = 10, extra = {}) => ({ T, c, l: c - 1, v: 100.6, t, ...extra });
+  const base = [row('SPY'), row('IWM'), row('BRK.B', 584.17), row('ALLpI', 25), row('AAA')], why = (rows, over = {}) => parseMassiveDay({ status: 'OK', results: rows, ...over }, D).why ?? null;
+  const good = parseMassiveDay({ status: 'DELAYED', results: [...base, ...M_FILL] }, D);
+  assert.deepEqual([good.why, good.rows.get('BRK-B'), good.rows.get('AAA')], [undefined, [584.17, 583.17, 101], [10, 9, 101]], 'слово status не важно, дробный объём округлён');
+  assert.deepEqual(['BRK.B', 'brk-b', 'BRK/B'].map(massiveKey), Array(3).fill('BRK-B'));
+  assert.deepEqual([good.rows.has('ALLPI'), good.rows.has('ALLpI')], [false, false], 'привилегированная ALLpI не встаёт на место обыкновенной ALLPI');
+  assert.match(why([...base, ...M_FILL.slice(0, 8995)]), /неполный день: годных строк 9000/);
+  assert.equal(why([...base, ...M_FILL.slice(0, 9995)]), null, 'ровно 10 000 — годный');
+  assert.match(why([...base.slice(1), ...M_FILL]), /нет SPY или IWM/); assert.match(why([base[0], ...base.slice(2), ...M_FILL]), /нет SPY или IWM/);
+  for (const j of [{ status: 'OK', resultsCount: 0 }, { status: 'OK', results: [] }, { results: 'мусор' }, null, 'строка']) assert.match(parseMassiveDay(j, D).why, /неполный день: годных строк 0/);
+  // метка строки: час бывает разный, день — тот же
+  for (const w of ['00:00', '16:00', '20:00']) assert.equal(why([row('SPY', 10, { t: nyToMs(`${D}T${w}`) }), ...base.slice(1), ...M_FILL]), null, w);
+  for (const x of [nyToMs('2026-12-23T00:00'), undefined, 1e300]) assert.equal(why([row('SPY', 10, { t: x }), ...base.slice(1), ...M_FILL]), null, String(x));
+  assert.match(why([row('SPY', 10, { t: nyToMs('2026-12-21T20:00') }), ...base.slice(1), ...M_FILL]), /сводка за другой день \(2026-12-21\)/);
+  // мусор в строках: нет цены, цена строкой, отрицательный объём, не объект — строки нет; невозможный минимум — бар есть, минимума нет
+  const bad = parseMassiveDay({ results: [...base, null, 5, row('B1', '10'), row('B2', null), row('B3', 0), row('B4', 10, { v: -1 }), row('B5', 10, { v: 'x' }), row('L1', 10, { l: 11 }), row('L2', 10, { l: 0 }), row('L3', 10, { l: null }), ...M_FILL] }, D).rows;
+  assert.deepEqual([['B1', 'B2', 'B3', 'B4', 'B5'].filter(x => bad.has(x)), bad.get('L1'), bad.get('L2'), bad.get('L3')], [[], [10, null, 101], [10, null, 101], [10, null, 101]]);
+});
+
+await okAsync('Massive: добираются все пропущенные дни и дыры внутри ряда; закрытие последнего дня перед дырой сверено с кэшем; сплит в дыре, скачок, нулевой объём, чужая бумага — без бара; минимум — в шкале дня', async () => {
+  const dir = join(TMP, '..', '.selftest-massive'), { readLows } = await import('./lib/prices.mjs');
+  const D = '2026-12-23', d2 = '2026-12-22', d1 = '2026-12-21', d0 = '2026-12-18', H = '2026-12-16', HP = '2026-12-15';
+  const days = bizDays('2026-11-02', D).filter(d => !isMarketClosed(d));
+  const ser = (px, { to = d1, holes = [], adj = 1 } = {}) => days.filter(d => d <= to && !holes.includes(d)).map(d => [d, px, Math.round(px * adj * 1e4) / 1e4, 1e6]);
+  const reset = () => {
+    rmSync(dir, { recursive: true, force: true });
+    for (const b of ['SPY', 'IWM']) writePriceCache(dir, b, ser(100));
+    writePriceCache(dir, 'BRK-B', ser(100, { adj: 0.98 }));                                    // последний бар ряда — с поправкой на дивиденд
+    writePriceCache(dir, 'BF.B', ser(100, { to: D, holes: [d2] }));                             // Yahoo отдал свежий день, а вчерашний пуст
+    writePriceCache(dir, 'DEEP', ser(100, { to: d0 }));                                         // ряд кончился раньше, чем у всех
+    writePriceCache(dir, 'LATER', ser(100, { to: D, holes: [H] }));
+    writePriceCache(dir, 'HAVE', [...ser(100), [d2, 101, 101, 9e5]]);                           // запасной бар дня от сборки GitHub, без минимума
+    writePriceCache(dir, 'WRONG', [...ser(100), [d2, 120, 120, 9e5]]);                          // то же, но бар не тот, что у Massive
+    for (const s of ['SPLIT', 'KNOWN', 'JUMP', 'ZERO', 'ALIEN', 'NOROW', 'BACK']) writePriceCache(dir, s, ser(s === 'SPLIT' ? 200 : s === 'ALIEN' ? 57 : 100));
+    writePriceCache(dir, 'YOUNG', [[D, 100, 100, 1e6]]);                                        // первый бар — сегодня: прошлые дни не дыра
+    writeJson(join(dir, 'prices', '_splits.json'), { LATER: [[d1, 2]], KNOWN: [[d2, 2]], 'BF.B': [[D, 4]] });
+  };
+  const syms = ['BRK-B', 'BF.B', 'DEEP', 'LATER', 'HAVE', 'WRONG', 'SPLIT', 'KNOWN', 'JUMP', 'ZERO', 'ALIEN', 'NOROW', 'BACK', 'YOUNG', 'NONE'];
+  const rowOf = (d, T) => {
+    if (T === 'NOROW' && d > d1) return null;
+    if (T === 'BACK' && d === d2) return null;                                                  // торги остановлены на день
+    const c = d === d2 ? (T === 'JUMP' ? 150 : 102) : d === D ? (T === 'JUMP' ? 151 : 103) : 100;
+    return [c, c - 2, T === 'ZERO' && d > d1 ? 0 : 5e5 + 0.4];
+  };
+  const stub = over => massiveStub(['SPY', 'IWM', 'BRK.B', ...syms.filter(s => s !== 'BRK-B' && s !== 'NONE').map(s => s.replace('-', '.'))], rowOf, over);
+  try {
+    reset();
+    const s = stub(), src = massiveTest(s), last = t => readPriceCache(dir, t).slice(-3).map(r => r.slice(0, 3));
+    const r = await massiveFill(dir, src, { syms: syms.filter(t => t !== 'LATER'), must: ['SPY', 'IWM'], upTo: D });
+    assert.deepEqual([r.days, r.anchor, s.calls], [[d1, d2, D], d0, [d0, D, d2, d1]], 'DEEP одна: 1 из 17 — больше 3%; сначала день сверки, затем от нового к старому');
+    assert.deepEqual(last('SPY'), [[d1, 100, 100], [d2, 102, 102], [D, 103, 103]]);
+    assert.deepEqual(last('BRK-B'), [[d1, 100, 98], [d2, 102, 99.96], [D, 103, 100.94]], 'adjclose — в базе ряда');
+    assert.deepEqual(last('BF.B'), [[d1, 100, 100], [d2, 102, 102], [D, 100, 100]], 'дыра закрыта, бар Yahoo не тронут');
+    assert.deepEqual(last('DEEP'), [[d1, 100, 100], [d2, 102, 102], [D, 103, 103]]);
+    assert.deepEqual(last('HAVE'), [[d1, 100, 100], [d2, 101, 101], [D, 103, 103]], 'бар, который уже лежит, не переписан');
+    assert.deepEqual(last('BACK'), [[d0, 100, 100], [d1, 100, 100], [D, 103, 103]]);
+    for (const t of ['SPLIT', 'KNOWN', 'JUMP', 'ZERO', 'ALIEN', 'NOROW']) assert.equal(last(t).at(-1)[0], d1, t);
+    assert.deepEqual([readPriceCache(dir, 'YOUNG').length, readPriceCache(dir, 'SPY').at(-1)[3], existsSync(join(dir, 'prices', 'NONE.csv.gz'))], [1, 5e5, false]);
+    const why = t => r.rejected[t] ?? '';
+    assert.match(why('SPLIT'), /закрытие 2026-12-21: Massive 100, в кэше 200 — другая бумага или шкала/); assert.match(why('ALIEN'), /в кэше 57/); assert.match(why('KNOWN'), /сплит между 2026-12-21 и 2026-12-23/);
+    assert.match(why('WRONG'), /закрытие 2026-12-22: Massive 102, в кэше 120/); assert.match(why('JUMP'), /скачок 51% к 2026-12-21/); assert.match(why('ZERO'), /объём 0 за/); assert.match(why('NOROW'), /нет строки за/);
+    // минимумы: у каждого добранного дня и накануне; у бумаги, чей запасной бар уже лежал, — тоже; у дробления после дня — в шкале дня
+    const lows = readLows(dir), at = (t, d) => lows.get(`${t}|${d}`);
+    assert.deepEqual([at('SPY', d2), at('SPY', D), at('HAVE', d2), at('BF.B', d2), at('ALIEN', d2), at('WRONG', d2), at('SPY', d0)], [[100, 98], [101, 100], [100, 98], [400, 392], undefined, undefined, undefined], 'BF.B: сплит 4:1 — на следующий день после дыры');
+    const note = massiveNote(r);
+    assert.match(note, /^бары Massive \(пропущены 2026-12-21, 2026-12-22, 2026-12-23; сверка по 2026-12-18; запросов 4\): 2026-12-21 — у 1, 2026-12-22 — у 5, 2026-12-23 — у 6 \(/); assert.ok(!note.includes('MKEY'));
+    // второй раз ничего не нужно и ничего не спрашивается; новый ответ Yahoo с той же дырой стёр бар — он возвращается без запроса
+    assert.equal(await massiveFill(dir, src, { syms: ['SPY', 'BF.B'], upTo: D }), null);
+    writePriceCache(dir, 'BF.B', ser(100, { to: D, holes: [d2] }));
+    const again = await massiveFill(dir, src, { syms: ['SPY', 'BF.B'], upTo: D, min: 5 });
+    assert.deepEqual([again.asked, again.filled, s.calls.length, last('BF.B')[1][1]], [0, { 'BF.B': [d2] }, 4, 102]);
+    // глубокая дыра одна: до сплита 2:1 закрытие дня было вдвое выше — минимум в слое номинальный, бар — в шкале ряда
+    reset();
+    const s2 = stub(), one = await massiveFill(dir, massiveTest(s2), { syms: ['LATER'], upTo: D });
+    assert.deepEqual([s2.calls, one.filled, readPriceCache(dir, 'LATER').find(x => x[0] === H)], [[HP, H], { LATER: [H] }, [H, 100, 100, 5e5]]);
+    assert.deepEqual(readLows(dir).get(`LATER|${H}`), [196, 196]);
+    // две дыры порознь: у второй накануне — день, которого среди сводок нет, — минимума накануне нет, а не чужой
+    reset(); writePriceCache(dir, 'BACK', ser(100, { to: D, holes: [H, d2] })); rmSync(join(dir, 'prices', '_splits.json'));
+    const s3 = massiveStub(['SPY', 'IWM', 'BACK'], d => (d === H ? [100, 90, 1e6] : [100, 98, 1e6]));
+    await massiveFill(dir, massiveTest(s3), { syms: ['BACK'], upTo: D });
+    assert.deepEqual([s3.calls, readLows(dir).get(`BACK|${H}`), readLows(dir).get(`BACK|${d2}`)], [[HP, d2, H], [90, 98], [98]]);
+    // сплиты сборки GitHub ещё не в файле — передаются отдельно; минимумы — только нужным бумагам
+    reset(); writeJson(join(dir, 'prices', '_splits.json'), {});
+    const two = await massiveFill(dir, massiveTest(stub()), { syms: ['LATER', 'KNOWN'], upTo: D, splits: { LATER: [[d1, 2]], KNOWN: [[d2, 2]] }, lowsNeed: d => new Set(d === H ? ['LATER'] : []) });
+    assert.match(two.rejected.KNOWN, /сплит между/); assert.deepEqual([readLows(dir).get(`LATER|${H}`), readLows(dir).size], [[196, 196], 1]);
+    // порог: одна бумага из сорока — остановлена, а не опоздание; две — опоздание; SPY и IWM — всегда; min — не меньше скольких
+    reset();
+    const many = Array.from({ length: 40 }, (_, i) => 'M' + String(i).padStart(2, '0'));
+    for (const [i, t] of many.entries()) writePriceCache(dir, t, ser(100, { to: D, holes: i < 2 ? [d2] : [] }));
+    const ask = async (list, opt = {}) => { const x = stub(); await massiveFill(dir, massiveTest(x), { syms: list, upTo: D, total: 40, ...opt }); return x.calls; };
+    assert.deepEqual([await ask(many.slice(1)), await ask(many, { min: 3 }), await ask(['SPY'])], [[], [], []], 'SPY без бара дня, но дня от него не требуют — один из сорока');
+    assert.deepEqual([await ask(['SPY'], { must: ['SPY'] }), await ask(many)], [[d1, D, d2], [d1, d2]]);
+    // бумага из must, чей ряд кончился глубже потолка дней, запросов не вызывает: сверить её будет не с чем
+    writePriceCache(dir, 'M05', ser(100, { to: H }));
+    assert.deepEqual([await ask(['M05'], { must: ['M05'], maxDays: 4 }), await ask(['M05'], { must: ['M05'], maxDays: 5 })], [[], [H, D, d2, d1, d0]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+await okAsync('Massive: какой день сверки и каких дней ждать — сокращённый день, праздники, стык лет, Страстная пятница; потолок дней — последние', async () => {
+  const dir = join(TMP, '..', '.selftest-massive2');
+  const gap = async (upTo, last, opt = {}) => {
+    const days = bizDays(addDaysIso(last, -60), last).filter(d => !isMarketClosed(d)), s = massiveStub(['SPY', 'IWM'], () => [100, 99, 1e6]);
+    rmSync(dir, { recursive: true, force: true });
+    for (const b of ['SPY', 'IWM']) writePriceCache(dir, b, days.map(d => [d, 100, 100, 1e6]));
+    await massiveFill(dir, massiveTest(s, { wait: true }), { syms: ['SPY', 'IWM'], must: ['SPY', 'IWM'], upTo, ...opt });
+    const at = readPriceCache(dir, 'SPY').map(r => r[0]);
+    assert.deepEqual(at, [...new Set(at)].sort(), 'дни по порядку, без повторов');
+    return [s.calls, at.filter(d => d > last)];
+  };
+  try {
+    assert.deepEqual(await gap('2026-12-24', '2026-12-22'), [['2026-12-22', '2026-12-24', '2026-12-23'], ['2026-12-23', '2026-12-24']], 'сокращённый день');
+    assert.deepEqual(await gap('2026-12-28', '2026-12-23'), [['2026-12-23', '2026-12-28', '2026-12-24'], ['2026-12-24', '2026-12-28']], 'Рождество');
+    assert.deepEqual(await gap('2027-01-04', '2026-12-30'), [['2026-12-30', '2027-01-04', '2026-12-31'], ['2026-12-31', '2027-01-04']], 'стык лет');
+    assert.deepEqual(await gap('2027-03-26', '2027-03-24'), [['2027-03-24', '2027-03-25'], ['2027-03-25']], 'Страстная пятница: биржа закрыта — нужен четверг');
+    assert.deepEqual(await gap('2027-03-26', '2027-03-25'), [[], []]);
+    assert.deepEqual(await gap('2027-03-29', '2027-03-25'), [['2027-03-25', '2027-03-29'], ['2027-03-29']]);
+    assert.deepEqual(await gap('2026-11-27', '2026-11-25'), [['2026-11-25', '2026-11-27'], ['2026-11-27']], 'День благодарения');
+    // пропущено шесть дней: списку — не больше четырёх последних и день сверки (пять запросов, без паузы); SPY без требования дня — по доле
+    assert.deepEqual(await gap('2026-12-23', '2026-12-15', { must: [] }), [['2026-12-15', '2026-12-23', '2026-12-22', '2026-12-21', '2026-12-18'], ['2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23']]);
+    assert.deepEqual((await gap('2026-12-23', '2026-12-15', { maxDays: MASSIVE.window }))[1].length, 6);
+    assert.deepEqual((await gap('2026-12-23', '2026-11-20', { maxDays: MASSIVE.window }))[0].length, 15, 'окно — 14 дней и день сверки');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+await okAsync('Massive: 5 запросов в минуту, срок вызова, выключатель; отказ, 429, таймаут, обрыв и неполный день называются в журнале, ключа в тексте нет', async () => {
+  const dir = join(TMP, '..', '.selftest-massive3'), D = '2026-12-23';
+  const seed = (last = '2026-12-21') => { rmSync(dir, { recursive: true, force: true }); for (const b of ['SPY', 'IWM']) writePriceCache(dir, b, bizDays('2026-10-01', last).filter(d => !isMarketClosed(d)).map(d => [d, 100, 100, 1e6])); };
+  const row = () => [100, 99, 1e6], bench = { syms: ['SPY', 'IWM'], must: ['SPY', 'IWM'], upTo: D }, top = () => readPriceCache(dir, 'SPY').at(-1)[0];
+  try {
+    // семь дней и день сверки: справочник ждёт минуту, список на этом останавливается и берёт то, что получено
+    seed('2026-12-14');
+    let s = massiveStub(['SPY', 'IWM'], row), src = massiveTest(s, { wait: true });
+    await massiveFill(dir, src, { ...bench, maxDays: MASSIVE.window });
+    assert.deepEqual([s.calls.length, src.slept, top()], [8, [MASSIVE.minuteMs], D]);
+    seed('2026-12-14'); s = massiveStub(['SPY', 'IWM'], row); src = massiveTest(s);
+    let r = await massiveFill(dir, src, { ...bench, maxDays: MASSIVE.window });
+    assert.deepEqual([s.calls.length, Object.values(r.why), src.fails], [5, ['5 запросов за минуту уже ушли'], 0]);
+    src.tick(MASSIVE.minuteMs);
+    r = await massiveFill(dir, src, { ...bench, maxDays: MASSIVE.window });
+    assert.deepEqual([s.calls.length, r.asked, r.why, readPriceCache(dir, 'SPY').filter(x => x[0] > '2026-12-14').length], [8, 3, {}, 7], 'через минуту — остальное, полученное не переспрашивается');
+    // срок вызова у списка — 75 с; у справочника его нет
+    for (const [wait, n] of [[false, 2], [true, 3]]) {
+      seed(); let slow; s = massiveStub(['SPY', 'IWM'], row, { '*': j => { slow.tick(40000); return j; } }); slow = massiveTest(s, { wait });
+      r = await massiveFill(dir, slow, bench); assert.equal(s.calls.length, n); if (!wait) assert.match(Object.values(r.why)[0], /срок вызова 75 с исчерпан/);
+    }
+    // отказы: [ответ, запросов, что в журнале, выключен ли]
+    const fail = e => () => { throw e; }, net = Object.assign(new TypeError('fetch failed: MKEY'), { cause: { code: 'ECONNRESET' } });
+    for (const [over, asked, text, off] of [
+      [401, 1, /2026-12-21 — ключ не принят \(HTTP 401\); до конца запуска не спрашиваю/, true], [403, 3, /2026-12-23 — день не отдан \(HTTP 403\)/, false], [429, 1, /лимит \(HTTP 429\)$/, false], [503, 1, /HTTP 503$/, false],
+      [fail(net), 1, /сбой запроса \(ECONNRESET\)$/, false], [() => new Response('<html>MKEY'), 1, /сбой запроса \(SyntaxError\)$/, false],
+      [j => ({ ...j, results: j.results.slice(0, 9000) }), 3, /неполный день: годных строк 9000/, false], [j => ({ ...j, results: j.results.slice(1) }), 3, /нет SPY или IWM/, false], [() => ({ status: 'OK', resultsCount: 0 }), 3, /годных строк 0/, false],
+    ]) {
+      seed(); s = massiveStub(['SPY', 'IWM'], row, { '*': over }); src = massiveTest(s); r = await massiveFill(dir, src, bench);
+      assert.deepEqual([s.calls.length, r.asked, top(), !!src.off], [asked, asked, '2026-12-21', off], String(over)); assert.match(massiveNote(r), text); assert.ok(!massiveNote(r).includes('MKEY'), massiveNote(r));
+      if (off) assert.equal(await massiveFill(dir, src, bench), null, 'выключен — больше не спрашивает');
+    }
+    // 429: минуту выбрали другие сборки того же аккаунта — раньше следующей не спрашиваем; 403 только за свежий день: остальные дни берутся
+    seed(); s = massiveStub(['SPY', 'IWM'], row, { '*': (j, d, n) => (n === 1 ? new Response('', { status: 429 }) : j) }); src = massiveTest(s);
+    await massiveFill(dir, src, bench); await massiveFill(dir, src, bench); assert.equal(s.calls.length, 1);
+    src.tick(MASSIVE.minuteMs); await massiveFill(dir, src, bench); assert.deepEqual([s.calls.length, top()], [4, D]);
+    seed(); s = massiveStub(['SPY', 'IWM'], row, { [D]: 403 }); r = await massiveFill(dir, massiveTest(s), bench);
+    assert.deepEqual([top(), Object.keys(r.why)], ['2026-12-22', [D]]);
+    // шесть неудач за запуск — выключатель
+    seed(); s = massiveStub(['SPY', 'IWM'], row, { '*': 503 }); src = massiveTest(s);
+    for (let i = 0; i < 9; i++) { await massiveFill(dir, src, bench); src.tick(120e3); }
+    assert.deepEqual([s.calls.length, src.off], [MASSIVE.failOff, '6 неудач за запуск']);
+    // висящий ответ обрывает таймаут запроса
+    seed(); src = massiveTest({ fetchImpl: (u, init) => new Promise((_, rej) => { const keep = setTimeout(() => {}, 5000); init.signal.addEventListener('abort', () => { clearTimeout(keep); rej(init.signal.reason); }); }) }, { p: { ...MASSIVE, timeoutMs: 1000 } });
+    r = await massiveFill(dir, src, bench); assert.match(massiveNote(r), /нет ответа за 1 с/);
+    // настоящий fetch: недопустимый ключ он цитирует в тексте ошибки целиком — в журнал текст не идёт
+    for (const key of ['SEK\nRET-KEY', 'СЕКРЕТ-RET-KEY']) { r = await massiveFill(dir, massiveSource({ key, base: 'http://127.0.0.1:9' }), bench); assert.match(massiveNote(r), /сбой запроса/); assert.ok(!/RET-KEY/.test(massiveNote(r)), massiveNote(r)); }
+    // выключатель списка — отдельно от ключа
+    const said = [], sw = env => massiveListKey(env, m => said.push(m));
+    assert.deepEqual([sw({ MASSIVE_API_KEY: 'k' }), sw({ MASSIVE_API_KEY: 'k', MASSIVE_LIST: '0' }), sw({ MASSIVE_API_KEY: 'k', MASSIVE_LIST: '' }), sw({ MASSIVE_API_KEY: 'k', MASSIVE_LIST: '1' }), said.length], ['', '', '', 'k', 0]);
+    assert.deepEqual([sw({ MASSIVE_LIST: '1' }), said.length], ['', 1]); assert.match(said[0], /MASSIVE_API_KEY пуст/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -7654,6 +7858,10 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.equal(await run('2'), 0); assert.deepEqual(readJson(file), ref, 'негодный годного не заменяет');
       assert.ok(lines.some(l => /хуже лежащего \(в справочнике D−1 формы разобраны по /.test(l)), lines.join('\n'));
       writeJson(live, forms); clean();
+      // до конца работы второго прохода не успеть — неполный собирается с первой попытки, а не на последней (здесь — через минуту)
+      fresh = syms.slice(2); rmSync(file); lines.length = 0;
+      assert.equal(await ir.main(['--state', state, '--no-sync', '--max-min', '1', '--interval', '5', '--now', nowIso, '--min-tickers', '2', '--no-forms-from'], { PAPER_URL: api.base, PAPER_TOKEN: 'tok' }), 0);
+      assert.deepEqual([readJson(file).partial, lines.filter(l => /попытка \d/.test(l)).length], [true, 1]); clean();
       fresh = syms.slice(1);                                                 // утром Yahoo отдал день; одна бумага не торгуется
       assert.equal(await run('2'), 0); ref = readJson(file);
       assert.deepEqual([ref.n, ref.partial], [33, undefined], 'утренний запуск пересобрал справочник; одна бумага без бара неполным его не делает');
@@ -7685,14 +7893,17 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   });
 
   // Шаг баров справочника без расчёта (задание 23.12.2026): 40 бумаг, ряды в копии данных — по день перед asOf, у SPY и IWM тоже. answer(sym, время) —
-  // что отвечает источник: 'bar' — ряд с баром asOf, null — нет ответа, иначе ряд без него и котировка [цена, время, изменение, %]
-  const barStep = async (wall, answer, body) => {
+  // что отвечает источник: 'bar' — ряд с баром asOf, null — нет ответа, иначе ряд без него и котировка [цена, время, изменение, %].
+  // holes — сколько торговых дней перед asOf нет ни в копии данных, ни в ответах; massive — подставной Massive: over для massiveStub ({} — отдаёт всё), null — ключа нет
+  const barStep = async (wall, answer, body, { holes = 0, massive = null } = {}) => {
     const data = join(ROOT, '.selftest-intraday5'), { asOf, forDay } = refDays(ny(wall), wall.slice(0, 10), barClosedAtMs), prev = prevMarketDay(asOf);
     rmSync(data, { recursive: true, force: true });
     const syms = Array.from({ length: 40 }, (_, i) => 'LT' + String.fromCharCode(65 + (i % 26)) + (i < 26 ? 'A' : 'B')), all = ['SPY', 'IWM', ...syms];
-    const hist = bizDays(addDaysIso(asOf, -60), prev).filter(d => !isMarketClosed(d)).map(d => [d, 100, 100, 1e6]);
+    const past = bizDays(addDaysIso(asOf, -60), prev).filter(d => !isMarketClosed(d)), hist = past.slice(0, past.length - holes).map(d => [d, 100, 100, 1e6]), gone = past.slice(past.length - holes);
     for (const t of all) writePriceCache(data, t, hist);
     const ctx = { stage: { sync: true, forms: true, built: true }, universe: Object.fromEntries(syms.map(t => [t, prev])) }, lines = [], orig = console.log;
+    const mv = massive && massiveStub(all, d => (d === asOf ? [103, 101, 1e6] : gone.includes(d) ? [101, 99, 1e6] : [100, 98, 1e6]), massive);
+    if (mv) ctx.massive = massiveTest(mv, { wait: true });
     // попытка в момент w -> { ok, why, asked: кого спросили }
     const step = async (w, lastChance = false) => {
       const asked = []; ctx.lastChance = lastChance;
@@ -7706,10 +7917,10 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
         }
         return { got, failed, limited: false };
       };
-      return { ...await ir.attempt({ data, noSync: true, token: 'tok', minTickers: 10, interval: 300 }, { asOf, forDay }, ctx, { fetchBarsImpl, nowMs: () => ny(w) }), asked };
+      return { ...await ir.attempt({ data, noSync: true, token: 'tok', minTickers: 10, interval: 300, massiveKey: mv ? 'MKEY' : '', massiveUrl: 'http://127.0.0.1:9' }, { asOf, forDay }, ctx, { fetchBarsImpl, nowMs: () => ny(w) }), asked };
     };
     console.log = (...x) => { lines.push(x.join(' ')); };
-    try { await body({ step, ctx, lines, syms, all, asOf, prev, last: t => readPriceCache(data, t).at(-1), put: (t, r) => writePriceCache(data, t, [...hist, r]), opens: () => readOpens(data), lows: () => readLows(data) }); }
+    try { await body({ step, ctx, lines, syms, all, asOf, prev, gone, massive: mv?.calls, ser: t => readPriceCache(data, t), last: t => readPriceCache(data, t).at(-1), put: (t, r) => writePriceCache(data, t, [...hist, r]), opens: () => readOpens(data), lows: () => readLows(data) }); }
     finally { console.log = orig; rmSync(data, { recursive: true, force: true }); }
   };
 
@@ -7741,6 +7952,65 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       const r = await step(W);
       assert.deepEqual([r.ok, ctx.fresh, ctx.partial, last('LTAA')[0], last('LTBA')[1], lows().get(`LTBA|${D}`)], [true, 39, false, '2026-12-23', 101, [100]], r.why);
     });
+  });
+
+  await okAsync('контур B, Massive: обычная ночь — ни запроса, ни строки журнала; опоздание — бар с первой попытки без ожидания; вторая поздняя ночь подряд, дыра в три дня и дыра на вчерашнем — все дни вместе с минимумами', async () => {
+    const old = [100, closeAt('2026-12-01')], nights = [['2026-12-23T23:52', '2026-12-23'], ['2026-12-24T07:00', '2026-12-23'], ['2026-12-24T23:52', '2026-12-24'], ['2026-12-28T23:52', '2026-12-28'], ['2027-01-04T23:52', '2027-01-04'], ['2027-03-26T23:52', '2027-03-25'], ['2027-03-29T23:52', '2027-03-29']];
+    // обычная ночь, у одной бумаги из сорока торги остановлены: журнал и данные — как без ключа
+    const seen = [];
+    for (const massive of [null, {}]) await barStep(nights[0][0], sym => (sym === 'LTAA' ? old : 'bar'), async ({ step, ctx, lines, all, ser, lows, massive: calls }) => {
+      assert.equal((await step(nights[0][0])).ok, true); seen.push([lines, all.map(ser), [...lows()], ctx.fresh, ctx.partial]);
+      if (calls) assert.deepEqual([calls, ctx.massive.days.size], [[], 0], 'в обычную ночь — ноль запросов');
+    }, { massive });
+    assert.deepEqual(seen[0], seen[1]);
+    for (const [wall, day] of nights) for (const [holes, a] of [[0, old], [1, old], [3, old], [6, old], [1, 'bar'], [2, 'bar']]) await barStep(wall, () => a, async ({ step, ctx, lines, all, asOf, gone, ser, lows, massive: calls }) => {
+      const r = await step(wall), name = `${wall}, дыр ${holes}, ${a === 'bar' ? 'свежий день есть' : 'свежего дня нет'}`, yahoo = a === 'bar';
+      assert.deepEqual([asOf, r.ok, r.asked.length, ctx.fresh, ctx.partial, ctx.lack], [day, true, 42, 40, false, null], name + ': ' + r.why);
+      const want = [...gone, ...(yahoo ? [] : [asOf])], check = prevMarketDay(want[0]);
+      assert.deepEqual([...calls].sort(), [check, ...want], name + ': день сверки и все пропущенные, по разу');
+      for (const t of all) assert.deepEqual(ser(t).filter(x => x[0] > check), [...gone.map(d => [d, 101, 101, 1e6]), [asOf, yahoo ? 102 : 103, yahoo ? 102 : 103, 1e6]], `${name}: ${t}`);
+      for (const d of want) assert.deepEqual(lows().get(`LTAA|${d}`), [d === asOf ? 101 : 99, prevMarketDay(d) === check ? 98 : 99], `${name}: минимум ${d}`);
+      assert.equal(lines.filter(l => /бары Massive \(пропущены/.test(l)).length, 1); assert.ok(!lines.some(l => l.includes('MKEY')));
+    }, { holes, massive: {} });
+  });
+
+  await okAsync('контур B, Massive: когда спрашивается — SPY или IWM без бара, больше 3% бумаг; не спрашивается — по сорвавшимся запросам и если ответов источника мало; без ключа и при отказе — как без него', async () => {
+    const W = '2026-12-22T23:52', D = '2026-12-22', old = [101, closeAt('2026-12-21')], at = m => new Date(Date.parse(W + 'Z') + m * 60e3).toISOString().slice(0, 16), bench = s => s === 'SPY' || s === 'IWM';
+    // источник заводит сам шаг: сверх пяти запросов в минуту он ждёт, а не бросает (часы и сеть подставлены только в остальных случаях)
+    await barStep(W, () => old, async ({ step, ctx }) => { delete ctx.massive; await step(W); assert.deepEqual([ctx.massive.wait, ctx.massive.fails], [true, 1]); }, { massive: {} });
+    await barStep(W, sym => (sym === 'IWM' ? old : 'bar'), async ({ step, last, massive }) => {
+      const r = await step(W); assert.deepEqual([r.ok, massive, last('IWM')], [true, ['2026-12-21', D], [D, 103, 103, 1e6]], r.why);
+    }, { massive: {} });
+    // SPY сорвался — следующая попытка спросит его снова; на последней попытке его бар берётся и без ответа
+    await barStep(W, sym => (sym === 'SPY' ? null : 'bar'), async ({ step, last, massive }) => {
+      const r = await step(W); assert.match(r.why, /у SPY нет бара/); assert.deepEqual(massive, []);
+      const z = await step(at(85), true); assert.deepEqual([z.ok, last('SPY')[1], massive.length], [true, 103, 2], z.why);
+    }, { massive: {} });
+    // источник ответил меньше чем по 97% бумаг: попытка не удастся и с Massive — не спрашиваем; ответил со второго раза — берём всем
+    await barStep(W, (sym, w) => (/^LT[A-C]A$/.test(sym) && w === W ? null : bench(sym) ? 'bar' : old), async ({ step, ctx, massive }) => {
+      assert.match((await step(W)).why, /ответил только по 92\.5%/); assert.deepEqual(massive, []);
+      const r = await step(at(5)); assert.deepEqual([r.ok, r.asked.length, ctx.fresh, ctx.partial, massive.length], [true, 3, 40, false, 2], r.why);
+    }, { massive: {} });
+    // бар пришёл не всем (в сводке нет трёх бумаг): остальное — как без Massive, ждём Yahoo; в повторе день не переспрашивается
+    await barStep(W, (sym, w) => (bench(sym) || (w >= at(20) && sym !== 'LTAA') ? 'bar' : old), async ({ step, ctx, massive }) => {
+      const r = await step(W); assert.match(r.why, /свежий бар 2026-12-22 только у 37 из 40/); assert.deepEqual([(await step(at(5))).asked, massive.length], [[], 2]);
+      const z = await step(at(20)); assert.deepEqual([z.ok, z.asked, ctx.fresh, massive.length], [true, ['LTAA', 'LTBA', 'LTCA'], 39, 2], z.why);
+    }, { massive: { '*': j => ({ ...j, results: j.results.filter(x => !/^LT[A-C]A$/.test(x.T)) }) } });
+    // отказы: ответы и исход каждой попытки — те же, что без ключа; спрашивается не чаще раза за попытку и не больше MASSIVE.failOff раз
+    const night = async massive => {
+      const out = []; let asked = 0;
+      await barStep(W, sym => (bench(sym) ? 'bar' : old), async ({ step, ctx, all, ser, lows, massive: calls }) => {
+        for (let m = 0; m <= 85; m += 5) { const r = await step(at(m), m === 85); out.push([r.ok, r.why, r.asked]); ctx.massive?.tick(300e3); }
+        out.push(all.map(ser), [...lows()], ctx.fresh, ctx.partial); asked = calls?.length;
+      }, { massive });
+      return { out, asked };
+    };
+    const base = await night(null);
+    for (const [over, n] of [[401, 1], [403, 6], [429, 6], [503, 6], [() => { throw new TypeError('fetch failed'); }, 6], [j => ({ ...j, results: j.results.slice(0, 9000) }), 6], [() => ({ status: 'OK', resultsCount: 0 }), 6]]) {
+      const x = await night({ '*': over }); assert.deepEqual(x.out, base.out, String(over)); assert.equal(x.asked, n, String(over));
+    }
+    // дыра на вчерашнем, а Massive отказал: справочник собирается сразу, с дырой, как раньше
+    await barStep(W, () => 'bar', async ({ step, ser, massive }) => { const r = await step(W); assert.deepEqual([r.ok, massive.length, ser('LTAA').some(x => x[0] === '2026-12-21')], [true, 1, false], r.why); }, { holes: 1, massive: { '*': 429 } });
   });
 
   await okAsync('контур B: повторы — бумаги без бара asOf переспрашиваются, только если их необычно много, не чаще раза в 20 минут и не на последней попытке; SPY — каждую попытку; пришёл бар или котировка — справочник полный', async () => {

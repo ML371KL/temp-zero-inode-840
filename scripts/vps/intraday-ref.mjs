@@ -22,8 +22,10 @@
 //      свежий бар лежит только у половины бумаг от $30 млн (ежедневная сборка обновляет ряды бумаг с покупками за 25 месяцев,
 //      остальные — по 150 за прогон). Бар незакрытого дня не берётся (lib/session.mjs). Тот же ответ несёт минимумы дня — они
 //      дописываются в копию слоя reference/lows.csv.gz за последние дни (отсев «скидка к рынку»). Бумаге, которой Yahoo ответил рядом
-//      без бара asOf, бар берётся из котировки того же ответа (quoteBars); без бара осталось больше 3% вселенной — эти бумаги
-//      переспрашиваются (REF.retryMin), а когда ещё одного прохода не успеть, справочник собирается неполным.
+//      без бара asOf, бар берётся из котировки того же ответа (quoteBars). Без бара осталось больше 3% вселенной, SPY или IWM либо у
+//      стольких же бумаг дыра в один и тот же недавний день — все пропущенные дни добираются из сводок рынка Massive (massiveBars;
+//      MASSIVE_API_KEY). Нет ключа или Massive не помог — бумаги без бара переспрашиваются (REF.retryMin), а когда ещё одного прохода не
+//      успеть, справочник собирается неполным.
 //   5. compute --only-morning --intraday-ref: справочник считает сам compute своими функциями (цена, оборот, просадка, признаки
 //      отсевов, пометка иностранных эмитентов). Его morning.json остаётся в рабочем каталоге и никуда не уходит.
 //   6. проверка и атомарная установка $STATE/ref/<день сигнала>.json (читает процесс сигналов signal-watch.mjs).
@@ -43,6 +45,7 @@ import { loadTickerRef, plausibleTicker, ALLOWED_EXCHANGES } from '../lib/univer
 import { OPENS_BENCH } from '../lib/opens.mjs';
 import { SIGNAL, refDays, refProblem, prevSecDay, prevMarketDay } from '../lib/intraday.mjs';
 import { d0BarFromQuote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from '../lib/d0fill.mjs';
+import { MASSIVE, massiveSource, massiveFill, massiveNote } from '../lib/massive.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -87,6 +90,8 @@ export function parseArgs(argv, env = process.env) {
     repoUrl: env.DATA_REPO_URL || 'https://github.com/ML371KL/temp-zero-inode-840.git',
     workerUrl: (env.PAPER_URL || 'https://radar840-quotes.financehub.workers.dev').replace(/\/$/, ''),
     token: env.PAPER_TOKEN || '',
+    // последний запасной источник (lib/massive.mjs): без ключа шаг не работает, сборка — как без него
+    massiveKey: env.MASSIVE_API_KEY || '', massiveUrl: env.MASSIVE_URL || MASSIVE.base,
     env,
   };
 }
@@ -175,6 +180,19 @@ function quoteBars(data, got, asOf) {
     applyD0Lows(data, asOf, prev, lows, new Set(Object.keys(lows)));
     return { filled: q.filled.length, note: quoteFillNote(q, bare.length) };
   } catch (e) { log(`запасной бар ${asOf} — сбой шага: ${e.message}`); return { filled: 0, note: null }; }
+}
+
+// Пропущенные дни — из сводок рынка Massive (lib/massive.mjs), когда бара asOf нет у SPY, IWM или больше чем у 3% вселенной либо у стольких же
+// бумаг дыра в один и тот же день из последних MASSIVE.window. names — бумаги, по которым источник ответил; меньше порога полноты — попытка всё равно
+// не удастся, запросы не тратим. SPY и IWM без ответа — только на последней попытке: следующая спросит их снова. Потолок дней — всё окно
+// (столько баров хранит справочник): спешить некуда, сверх пяти запросов — пауза в минуту. -> итог massiveFill или null
+async function massiveBars(opts, ctx, { names, total, got, asOf }) {
+  if (!opts.massiveKey || names.length < total * (ctx.lastChance ? REF.freshShareLast : REF.freshShare)) return null;
+  try {
+    ctx.massive ??= massiveSource({ key: opts.massiveKey, base: opts.massiveUrl, wait: true });
+    const bench = OPENS_BENCH.filter(b => got.has(b) || ctx.lastChance);
+    return await massiveFill(opts.data, ctx.massive, { syms: [...names, ...bench], must: bench.filter(b => lastBar(opts.data, b) !== asOf), total, upTo: asOf, maxDays: MASSIVE.window });
+  } catch (e) { log(`бары Massive — сбой шага: ${e.message}`); return null; }
 }
 
 // По какой день в копии данных разобраны формы; если ветка data отстала от последнего рабочего дня SEC, а копия ночной сборки
@@ -266,12 +284,19 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
     const quote = quoteBars(opts.data, got, asOf);
     // SPY и IWM без бара asOf не получены: без них нет расчёта, и каждая попытка просит их заново
     for (const sym of got.keys()) if (!OPENS_BENCH.includes(sym) || !noBar(sym)) done.add(sym);
-    const bare = names.filter(noBar), lack = bare.filter(sym => done.has(sym));
+    let bare = names.filter(noBar);
+    const lackOf = () => { const lack = bare.filter(sym => done.has(sym)); return lack.length > names.length * (1 - REF.freshShare) ? new Set(lack) : null; };
     if (again || !ctx.lack) ctx.lackMs = nowMs();
-    ctx.lack = lack.length > names.length * (1 - REF.freshShare) ? new Set(lack) : null;
+    ctx.lack = lackOf();
     const transient = Object.keys(r.failed).filter(sym => !got.has(sym));
     log('бары:', JSON.stringify({ merged: stat.merged, missing: stat.missing.length, failed: transient.length, limited: r.limited, lows }));
     if (quote.note && (quote.filled || ctx.lack)) log(`${asOf}: ${quote.note}`);
+    const massive = await massiveBars(opts, ctx, { names: names.filter(sym => done.has(sym)), total: names.length, got, asOf });
+    if (massive) {
+      log(massiveNote(massive));
+      for (const b of OPENS_BENCH) if (!noBar(b)) done.add(b);
+      bare = names.filter(noBar); ctx.lack = lackOf();
+    }
     for (const b of OPENS_BENCH) if (lastBar(opts.data, b) !== asOf) return fail(`у ${b} нет бара ${asOf} (последний ${lastBar(opts.data, b) ?? '—'}): источник цен не ответил или день ещё не закрыт`);
     // Полнота — по ответам источника: бумага, на которую он ответил, но бара asOf не дал (торги остановлены, ушла с биржи), в
     // справочник не попадёт и повтором не лечится; повтор нужен тем, на кого ответа не было (сбой, лимит воркера)

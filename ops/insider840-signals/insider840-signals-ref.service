@@ -10,6 +10,8 @@ Group=dash
 WorkingDirectory=/srv/dash/repo-840
 # Воркер и токен — те же, что у сборки утреннего списка (бары через GET /bars); в воркер и в ветку data шаг ничего не пишет
 EnvironmentFile=/usr/local/etc/insider840-morning/env
+# Ключ последнего запасного источника баров (MASSIVE_API_KEY, scripts/lib/massive.mjs); файла нет — шаг работает без него
+EnvironmentFile=-/usr/local/etc/insider840-morning/massive.env
 Environment=NODE_ENV=production
 # git и Node пишут только в каталог состояния (ProtectHome и ProtectSystem=strict закрывают остальное)
 Environment=HOME=/var/lib/insider840-signals/build
