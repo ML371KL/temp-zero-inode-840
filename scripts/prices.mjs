@@ -23,7 +23,8 @@ import { fetchSymbolRanges, writeSymbolRanges, loadSymbolRanges } from './lib/sy
 import { loadAllTrades, loadTickerRef, resolveTicker, classFetchTickers, issuerCategory, plausibleTicker, exchangeCounts } from './lib/universe.mjs';
 import { openBarDay, dropOpenBars } from './lib/session.mjs';
 import { nyWall } from './lib/nytime.mjs';
-import { fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from './lib/d0fill.mjs';
+import { benchLack, fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from './lib/d0fill.mjs';
+import { prevMarketDay } from './lib/intraday.mjs';
 import { isNonCommon } from './lib/gates.mjs';
 import { MORNING } from './lib/morning.mjs';
 import { join } from 'node:path';
@@ -235,15 +236,42 @@ for (let qi = 0; qi < list.length || !staleQueued; qi++) {
 // сервера (scripts/vps/morning-build.mjs). Иначе бумага была бы только в одном из двух
 // списков, а бот торгует их пересечение. Бумаги — как план докачки сервера (compute.mjs --plan): покупки дня подачи от MORNING.minVal в
 // обыкновенных акциях, тикер строки и кандидаты в класс; кого из них спрашивать, решает общий отбор lib/d0fill.mjs (оборот и цена по D−1).
-// D0 — как d0Of в compute.mjs: последний бар SPY не позже дня подачи и не старше четырёх дней. Незакрытый день не трогаем (правило
-// lib/session.mjs). Без TIINGO_TOKEN работает только слой 1.
+// D0 — как d0Of в compute.mjs: последний бар SPY не позже дня подачи и не старше четырёх дней, поэтому запасной бар сначала берут сами SPY и
+// IWM (benchLack; задание 22.12.2026): без бара дня у SPY D0 стал бы прошлым днём, а бар за него есть у всех. Незакрытый день не трогаем
+// (правило lib/session.mjs). Без TIINGO_TOKEN работает только слой 1.
 const TIINGO_TOKEN = process.env.TIINGO_TOKEN ?? '';
 // Повтор сорвавшихся запросов к Tiingo: у сервера есть круги дозапроса, у GitHub — один вызов; повтор один, через паузу (ревью 1, находка 4)
 const D0_RETRY_MS = Number(process.env.D0_RETRY_MS ?? 45000);
+let tiingoOff = false;                // выключатель Tiingo (429, 401/403, срок) — общий для бенчмарков и бумаг дня
+// Запасной бар d0 бумагам need, у которых его нет; d0Trades — бумаги со сделкой в день D0 (им нужен минимум дня)
+async function fillD0(need, d0, prev, { d0Trades = new Set(), where = '' } = {}) {
+  const q = fillD0FromQuotes(DATA, quotes, need, d0, prev);
+  console.log(`[prices] ${where}${quoteFillNote(q, need.length)}`);
+  let lows = applyD0Lows(DATA, d0, prev, q.lows, d0Trades);
+  let rest = need.filter(t => !q.filled.includes(t));
+  for (let round = 1; rest.length && TIINGO_TOKEN && !tiingoOff; round++) {
+    const r = await fillD0FromTiingo(DATA, rest, d0, prev, { token: TIINGO_TOKEN });
+    console.log(`[prices] ${where}${round > 1 ? 'повтор: ' : ''}${d0FillNote(r, rest.length)}`);
+    lows += applyD0Lows(DATA, d0, prev, r.lows, d0Trades);
+    rest = Object.keys(r.failed);                      // сбои сети и 5xx; после выключателя (429, 401/403, срок) повтора нет
+    tiingoOff = !!r.off;
+    if (tiingoOff || !rest.length || round === 2) break;
+    await new Promise(res => setTimeout(res, D0_RETRY_MS));
+  }
+  if (lows) console.log(`[prices] минимум дня D0 из запасного источника записан у ${lows} бумаг (гейт «скидка к рынку»)`);
+}
 if (MODE === 'daily' && !OPENS_ONLY) {
   // Сбой шага прогон не роняет: бумаги без бара остаются «без цены», как до правки (ревью 1, находка 8)
   try {
     const fd = latestFilingDays(trades, 1)[0];
+    if (fd && openBarDay(nowMs()) !== fd && benchLack(DATA, fd).length) {
+      await fillD0(benchLack(DATA, fd), fd, prevMarketDay(fd), { where: 'бенчмарки: ' });
+      if (benchLack(DATA, fd).includes('SPY')) {
+        const why = `СПИСОК ПО ЦЕНАМ ПРОШЛОГО ДНЯ — бара SPY за день подачи ${fd} нет ни в ряду Yahoo, ни из запасных источников: D0 списка — ${readPriceCache(DATA, 'SPY')?.findLast(x => x[0] <= fd)?.[0] ?? 'нет'}`;
+        console.log(`::warning::${why}`);
+        console.log(`[prices] ВНИМАНИЕ: ${why}`);
+      }
+    }
     const spyS = readPriceCache(DATA, 'SPY') ?? [];
     const iD = fd ? spyS.findLastIndex(x => x[0] <= fd) : -1;
     const d0 = iD > 0 && spyS[iD][0] >= addDaysIso(fd, -4) ? spyS[iD][0] : null;
@@ -259,21 +287,7 @@ if (MODE === 'daily' && !OPENS_ONLY) {
         }
       }
       const need = [...day].filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === d0));
-      if (need.length) {
-        const q = fillD0FromQuotes(DATA, quotes, need, d0, prev);
-        console.log(`[prices] ${quoteFillNote(q, need.length)}`);
-        let lows = applyD0Lows(DATA, d0, prev, q.lows, d0Trades);
-        let rest = need.filter(t => !q.filled.includes(t));
-        for (let round = 1; rest.length && TIINGO_TOKEN; round++) {
-          const r = await fillD0FromTiingo(DATA, rest, d0, prev, { token: TIINGO_TOKEN });
-          console.log(`[prices] ${round > 1 ? 'повтор: ' : ''}${d0FillNote(r, rest.length)}`);
-          lows += applyD0Lows(DATA, d0, prev, r.lows, d0Trades);
-          rest = Object.keys(r.failed);                      // сбои сети и 5xx; после выключателя (429, 401/403, срок) повтора нет
-          if (r.off || !rest.length || round === 2) break;
-          await new Promise(res => setTimeout(res, D0_RETRY_MS));
-        }
-        if (lows) console.log(`[prices] минимум дня D0 из запасного источника записан у ${lows} бумаг (гейт «скидка к рынку»)`);
-      }
+      if (need.length) await fillD0(need, d0, prev, { d0Trades });
     }
   } catch (e) {
     // аннотация GitHub Actions: сбой видно в сводке прогона, а не только в журнале шага (повторное ревью 1, б)

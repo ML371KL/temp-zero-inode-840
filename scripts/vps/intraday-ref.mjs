@@ -21,7 +21,9 @@
 //   4. бары вселенной через воркер /bars (Yahoo с адреса VPS не трогаем) с перекрытием не меньше BARS_BACK_DAYS дней: в ветке data
 //      свежий бар лежит только у половины бумаг от $30 млн (ежедневная сборка обновляет ряды бумаг с покупками за 25 месяцев,
 //      остальные — по 150 за прогон). Бар незакрытого дня не берётся (lib/session.mjs). Тот же ответ несёт минимумы дня — они
-//      дописываются в копию слоя reference/lows.csv.gz за последние дни (отсев «скидка к рынку»).
+//      дописываются в копию слоя reference/lows.csv.gz за последние дни (отсев «скидка к рынку»). Бумаге, которой Yahoo ответил рядом
+//      без бара asOf, бар берётся из котировки того же ответа (quoteBars); без бара осталось больше 3% вселенной — эти бумаги
+//      переспрашиваются (REF.retryMin), а на последней попытке справочник собирается неполным.
 //   5. compute --only-morning --intraday-ref: справочник считает сам compute своими функциями (цена, оборот, просадка, признаки
 //      отсевов, пометка иностранных эмитентов). Его morning.json остаётся в рабочем каталоге и никуда не уходит.
 //   6. проверка и атомарная установка $STATE/ref/<день сигнала>.json (читает процесс сигналов signal-watch.mjs).
@@ -39,7 +41,8 @@ import { fetchBars, applyBars, applyLows, BACK_DAYS } from '../lib/bars.mjs';
 import { readPriceCache, turnover20 } from '../lib/prices.mjs';
 import { loadTickerRef, plausibleTicker, ALLOWED_EXCHANGES } from '../lib/universe.mjs';
 import { OPENS_BENCH } from '../lib/opens.mjs';
-import { SIGNAL, refDays, refProblem, prevSecDay } from '../lib/intraday.mjs';
+import { SIGNAL, refDays, refProblem, prevSecDay, prevMarketDay } from '../lib/intraday.mjs';
+import { d0BarFromQuote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from '../lib/d0fill.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -51,6 +54,12 @@ export const REF = {
   minTickers: 300,         // справочник с меньшим числом бумаг — не справочник (сбой источника цен)
   freshShare: 0.97,        // доля вселенной, по которой источник цен ответил, с которой справочник считается полным
   freshShareLast: 0.8,     // на последней попытке хватит и этого (остальные бумаги сигнала не дадут)
+  // Бумаги, которым источник ответил без бара asOf, переспрашиваются, только если их больше 1 − freshShare (обычно 0,2–0,4%: торги
+  // остановлены, ушла с биржи — повтор не поможет), и не раньше чем через столько минут после прошлого прохода по ним. Проход — вся
+  // вселенная, около 1 650 запросов к Yahoo (83 вызова воркера), а попыток до 17 ночью и до 9 утром: каждую попытку — это до 43 тыс.
+  // запросов за день, с паузой — не больше 5 проходов ночью и 2 утром (11,6 тыс.). На последней попытке не переспрашиваются: утром
+  // проход занял бы время, оставленное расчёту.
+  retryMin: 20,
   keepDays: 10,            // сколько справочников хранить
   morningMaxMin: 45,       // утренний повтор (запуск с 04:00 до 12:00 ET) работает не дольше: в 08:20 стартует торговый день бота
   // Жёсткий срок утреннего повтора: расчёт (compute, до 3 ГБ памяти) не начинается позже morningComputeBy и снимается, если идёт
@@ -149,6 +158,24 @@ export function closedOnly(res, asOf, nowMs) {
   return r;
 }
 
+// Бар asOf бумагам, которым Yahoo ответил рядом без него, — из котировки того же ответа, с теми же проверками, что у списка (lib/d0fill.mjs,
+// слой 1; Tiingo не спрашивается — его лимит общий со списком). Минимум дня — оттуда же, и тем, у кого бар asOf уже лежит в ветке data
+// (запасной, от прогона GitHub): без минимума отсев «скидка к рынку» счёл бы любую покупку дня asOf на 8% ниже закрытия сделкой ниже дневного
+// диапазона. Сбой шага сборку не роняет: бумаги остаются без бара. -> { filled, note: строка журнала или null }
+function quoteBars(data, got, asOf) {
+  try {
+    const prev = prevMarketDay(asOf), late = [...got].filter(([, res]) => res.series?.at(-1)?.[0] !== asOf), lows = {};
+    const bare = late.map(x => x[0]).filter(sym => lastBar(data, sym) !== asOf);
+    for (const [sym, res] of late) {
+      const { low } = d0BarFromQuote(res.quote, asOf, readPriceCache(data, sym)?.filter(x => x[0] < asOf), prev, res.splits);
+      if (low) lows[sym] = [low, res.lows?.find(x => x[0] === prev)?.[1] ?? null];
+    }
+    const q = fillD0FromQuotes(data, got, bare, asOf, prev);
+    applyD0Lows(data, asOf, prev, lows, new Set(Object.keys(lows)));
+    return { filled: q.filled.length, note: quoteFillNote(q, bare.length) };
+  } catch (e) { log(`запасной бар ${asOf} — сбой шага: ${e.message}`); return { filled: 0, note: null }; }
+}
+
 // По какой день в копии данных разобраны формы; если ветка data отстала от последнего рабочего дня SEC, а копия ночной сборки
 // списка на этом сервере свежее — её живой шард и состояние разбора кладутся в нашу копию. Возвращает день (или null).
 export function freshForms(opts, need) {
@@ -217,8 +244,10 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
     // Перекачивается всё, чего в этом запуске ещё не получали: и бумаги без бара asOf, и бумаги с ним (минимумы дня за последние дни
     // лежат только в ответе источника; бар из ветки data в обычную ночь закрытый, но перекачка этого не предполагает)
     const done = (ctx.got ??= new Set());
+    // Повтор: кому ответа не было — каждую попытку; кому источник ответил без бара asOf (ctx.lack — их необычно много) — по REF.retryMin
     const back = addDaysIso(asOf, -REF.barsBackDays);
-    const want = [...OPENS_BENCH, ...names].filter(sym => !done.has(sym));
+    const again = !ctx.lastChance && nowMs() - ctx.lackMs >= REF.retryMin * 60e3 ? ctx.lack : null;
+    const want = [...OPENS_BENCH, ...names].filter(sym => !done.has(sym) || again?.has(sym));
     const items = want.map(sym => {
       const last = sym in ctx.universe ? ctx.universe[sym] : lastBar(opts.data, sym);
       return { sym, from: minIso(last ? addDaysIso(minIso(last, asOf), -BACK_DAYS) : back, back) };
@@ -232,21 +261,33 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
     const needs = {};
     for (const [sym, res] of got) if (res?.lows?.length) needs[sym] = res.lows.slice(-SIGNAL.tailBars).map(x => x[0]);
     const lows = applyLows(opts.data, got, needs);
-    for (const sym of got.keys()) done.add(sym);
+    const noBar = sym => lastBar(opts.data, sym) !== asOf;
+    const quote = quoteBars(opts.data, got, asOf);
+    // SPY и IWM без бара asOf не получены: без них нет расчёта, и каждая попытка просит их заново
+    for (const sym of got.keys()) if (!OPENS_BENCH.includes(sym) || !noBar(sym)) done.add(sym);
+    const bare = names.filter(noBar), lack = bare.filter(sym => done.has(sym));
+    if (again || !ctx.lack) ctx.lackMs = nowMs();
+    ctx.lack = lack.length > names.length * (1 - REF.freshShare) ? new Set(lack) : null;
     const transient = Object.keys(r.failed).filter(sym => !got.has(sym));
     log('бары:', JSON.stringify({ merged: stat.merged, missing: stat.missing.length, failed: transient.length, limited: r.limited, lows }));
+    if (quote.note && (quote.filled || ctx.lack)) log(`${asOf}: ${quote.note}`);
     for (const b of OPENS_BENCH) if (lastBar(opts.data, b) !== asOf) return fail(`у ${b} нет бара ${asOf} (последний ${lastBar(opts.data, b) ?? '—'}): источник цен не ответил или день ещё не закрыт`);
     // Полнота — по ответам источника: бумага, на которую он ответил, но бара asOf не дал (торги остановлены, ушла с биржи), в
     // справочник не попадёт и повтором не лечится; повтор нужен тем, на кого ответа не было (сбой, лимит воркера)
     const answered = names.filter(sym => done.has(sym)).length;
     const share = names.length ? answered / names.length : 0;
-    ctx.fresh = names.filter(sym => lastBar(opts.data, sym) === asOf).length;
+    ctx.fresh = names.length - bare.length;
     log(`источник ответил по ${answered} из ${names.length} бумаг вселенной (${(share * 100).toFixed(1)}%); свежий бар ${asOf} у ${ctx.fresh}`);
     if (share < (ctx.lastChance ? REF.freshShareLast : REF.freshShare)) {
       return fail(`источник цен ответил только по ${(share * 100).toFixed(1)}% вселенной${r.limited ? ' (воркер ответил лимитом)' : ''}${transient.length ? `; не получены: ${transient.slice(0, 8).join(', ')}${transient.length > 8 ? '…' : ''}` : ''}`);
     }
     if (share < REF.freshShare) log('ВНИМАНИЕ (последняя попытка, идём как есть): бумаги без свежего бара в справочник не попадут и сигнала не дадут');
-    ctx.partial = share < REF.freshShare;
+    // Источник ответил, но без бара asOf сразу у многих (22.12.2026; обычно он есть у 99,6% вселенной) — это опоздание Yahoo, а не остановка
+    // торгов. Раньше такой ночью шаг останавливала проверка SPY выше; теперь бар SPY может быть запасным (lib/d0fill.mjs, из ветки data).
+    // Котировка бара не дала — ждём и переспрашиваем; на последней попытке: бумаг меньше порога — расчёт не начинаем, больше, но не все —
+    // справочник неполный, утренний запуск его пересоберёт.
+    if ((ctx.lack && !ctx.lastChance) || ctx.fresh < opts.minTickers) return fail(`свежий бар ${asOf} только у ${ctx.fresh} из ${names.length} бумаг: источник цен день ещё не отдал`);
+    ctx.partial = Math.min(share, ctx.fresh / names.length) < REF.freshShare;
     st.bars = true;
   }
   if (!st.built) {

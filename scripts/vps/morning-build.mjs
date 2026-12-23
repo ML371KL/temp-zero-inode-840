@@ -20,7 +20,7 @@
 //      «что дал каждый контур», если бот её написал                   --bot-split); список не меняется, неудача вставки — не сбой
 //   8. письмо (если в env есть TELEGRAM_*)                              — scripts/notify.mjs --sender vps; дубль исключает отметка в воркере
 //   5а. бар D0, которого нет в ряду Yahoo, — из котировки того же ответа (мета: цена после закрытия за D0), остальное — у Tiingo
-//      (lib/d0fill.mjs; Tiingo — с TIINGO_TOKEN) — тот же шаг у сборки GitHub
+//      (lib/d0fill.mjs; Tiingo — с TIINGO_TOKEN) — тот же шаг у сборки GitHub; у SPY и IWM — уже на шаге 4: по бару SPY определяется D0
 //   9. дозапрос бара D0 (waitD0): события дня, которым Yahoo отдал ряд    — список уже отправлен; бар пришёл — список пересобирается и,
 //      без бара D0, переспрашиваются каждые --interval секунд до сборки    если строки дня изменились, отправляется заново. Не с --once,
 //      GitHub (GITHUB_BUILD_UTC), не позже --until                        --dry-run, --no-d0-wait и не когда письма идут с сервера
@@ -42,7 +42,8 @@ import { fetchBars, applyBars, applyLows, barsFrom, LOWS_BACK_DAYS } from '../li
 import { OPENS_BENCH, readOpens, opensOf } from '../lib/opens.mjs';
 import { readPriceCache } from '../lib/prices.mjs';
 import { BOT_SPLIT_FILE, attachBotSplitFile } from '../lib/botsplit.mjs';
-import { D0FILL, fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, quoteVsBar, applyD0Lows } from '../lib/d0fill.mjs';
+import { D0FILL, benchLack, fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, quoteVsBar, applyD0Lows } from '../lib/d0fill.mjs';
+import { prevMarketDay } from '../lib/intraday.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -86,8 +87,8 @@ function run(cmd, args, { cwd, env, label }) {
 // догружен, цена ≥$5 и оборот считались бы на день раньше, чем в проверке стратегии. Биржа не торговала (Страстная пятница) — D0 законно раньше D.
 export function d0Verdict(plan, day, lastChance = false) {
   if (plan?.d0 === day || isMarketClosed(day)) return { ok: true };
-  const why = `бар D0 списка — ${plan?.d0 ?? 'нет'}, а день подачи ${day}: бары SPY не догружены, цена и оборот считались бы на день раньше`;
-  return lastChance ? { ok: true, warn: why } : { ok: false, why };
+  const why = tail => `бар D0 списка — ${plan?.d0 ?? 'нет'}, а день подачи ${day}: бары SPY не догружены, цена и оборот ${tail} на день раньше`;
+  return lastChance ? { ok: true, warn: `СПИСОК ПО ЦЕНАМ ПРОШЛОГО ДНЯ — ${why('считаются')} (бара SPY нет ни в ряду Yahoo, ни из запасных источников)` } : { ok: false, why: why('считались бы') };
 }
 const node = (script, args, o) => run(process.execPath, ['--max-old-space-size=3072', join(CODE, script), ...args], { cwd: CODE, label: script, ...o });
 
@@ -273,8 +274,8 @@ export function feedFillPending(opts, day, { lastChance = false } = {}) {
 }
 
 const lastBar = (data, t) => { const s = readPriceCache(data, t); return s?.length ? s[s.length - 1][0] : null; };
-// Торговый день перед d0 — по ряду SPY копии данных (бар D0 у бенчмарков докачан первым шагом); null — не определить
-export const prevTradingDay = (data, d0) => { const s = readPriceCache(data, 'SPY') ?? []; const i = s.findIndex(x => x[0] === d0); return i > 0 ? s[i - 1][0] : null; };
+// Торговый день перед d0 — по ряду SPY копии данных; бара d0 у самого SPY ещё нет (шаг бенчмарков) — по календарю биржи
+export const prevTradingDay = (data, d0) => { const s = readPriceCache(data, 'SPY') ?? []; const i = s.findIndex(x => x[0] === d0); return i > 0 ? s[i - 1][0] : prevMarketDay(d0); };
 const hasBarOn = (data, sym, iso) => (readPriceCache(data, sym) ?? []).some(x => x[0] === iso);
 // Запасной бар D0 (lib/d0fill.mjs): бумаги дня, которым Yahoo ответил рядом без бара D0, — слой 1, котировка из меты того же ответа (got —
 // ответы прохода), без запросов; что не закрыто — слой 2, Tiingo. Тот же шаг делает сборка GitHub (scripts/prices.mjs): иначе бумага была
@@ -306,7 +307,8 @@ async function fallbackD0(opts, ctx, got, syms, d0, where, { lowsNeed = new Set(
 // раз за ночь не спрашиваем: дневные цены у Tiingo готовы к 20:00 ET; в круге дозапроса переспрашиваются только сорвавшиеся (сеть, 5xx).
 // Бумаги сверх лимита вызова (ранг 21+) — решены на ночь: у сборки GitHub их тоже никто не спросит, а сервер, получивший бар, которого
 // у более поздней сборки GitHub нет, дал бы у бота красное (повторное ревью 1, а). Выключатель Tiingo (429, 401/403, сбои сети подряд,
-// срок вызова — lib/d0fill.mjs) действует до конца ночи.
+// срок вызова — lib/d0fill.mjs) действует до конца ночи. SPY и IWM, которых не спросили («сверить не с чем» — в ряду нет и бара накануне),
+// решёнными не считаются: запроса не было, а бар накануне может прийти со следующим ответом Yahoo (ревью #43, п. 3).
 async function tiingoD0(opts, ctx, syms, d0, prev, where) {
   const none = { filled: [], lows: {} };
   const done = (ctx.tiingoDone ??= new Set());
@@ -315,8 +317,11 @@ async function tiingoD0(opts, ctx, syms, d0, prev, where) {
   const r = await fillD0FromTiingo(opts.data, ask, d0, prev, { token: opts.tiingoToken, base: opts.tiingoUrl,
     ...(opts.tiingoFetch ? { fetchImpl: opts.tiingoFetch, pauseMs: 0 } : {}), ...(opts.tiingoP ? { p: opts.tiingoP } : {}) });
   log(`${where}: ${d0FillNote(r, ask.length)}`);
-  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped), ...r.deferred]) done.add(sym);
-  if (r.off) { ctx.tiingoOff = r.off; log(`${where}: Tiingo до конца ночи не спрашиваю — ${r.off}`); }
+  for (const sym of [...r.filled, ...Object.keys(r.rejected), ...Object.keys(r.skipped).filter(x => !OPENS_BENCH.includes(x)), ...r.deferred]) done.add(sym);
+  // Сбои копятся за ночь: бенчмарки переспрашивает каждая попытка, а двум бумагам до netFailOff сбоев подряд в одном вызове не дойти
+  ctx.tiingoFails = (ctx.tiingoFails ?? 0) + Object.keys(r.failed).length;
+  const off = r.off ?? (ctx.tiingoFails >= D0FILL.nightFailOff ? `${ctx.tiingoFails} сбоев запроса за ночь` : null);
+  if (off) { ctx.tiingoOff = off; log(`${where}: Tiingo до конца ночи не спрашиваю — ${off}`); }
   if (r.filled.length) ctx.d0Tiingo = [...new Set([...(ctx.d0Tiingo ?? []), ...r.filled])];
   return r;
 }
@@ -447,7 +452,8 @@ export async function attempt(opts, day, ctx) {
   // Перекачиваются всегда, даже когда бар за D и открытия за D в копии данных есть: ветка data хранит то, что записал последний прогон
   // GitHub, а он мог идти до закрытия торгов (ночь 17→18.11.2026 — бары 17.11 по состоянию на 15:28). Сборка на сервере идёт после
   // закрытия. have — бары за D в копии уже лежат: если источник не ответил, на последней попытке идём с ними (как до правки), а не
-  // остаёмся без списка.
+  // остаёмся без списка. ctx.spyAnswered — источник этой ночью уже отвечал по SPY, а шаг повторяется, потому что бара дня подачи в ответе не
+  // было: сбой повтора на последней попытке список тоже не отменяет (ревью #43, п. 2).
   if (!st.bench) {
     const store = readOpens(opts.data);
     const have = (lastBar(opts.data, 'SPY') ?? '') >= day && OPENS_BENCH.every(b => opensOf(store, b, day));
@@ -455,14 +461,23 @@ export async function attempt(opts, day, ctx) {
     const r = await fetchBars(opts.workerUrl, opts.token, OPENS_BENCH.map(sym => ({ sym, from })));
     const failed = Object.keys(r.failed);
     const why = failed.length || r.limited ? `бары бенчмарков не получены: ${failed.map(s => `${s} (${r.failed[s]})`).join(', ') || 'лимит'}` : null;
-    if (why && !(have && ctx.lastChance)) return fail(why);
-    if (why) log(`ВНИМАНИЕ (последняя попытка, идём как есть): ${why} — остаются бары из ветки data, они могли быть записаны до закрытия торгов`);
-    else {
+    if (r.got.has('SPY')) ctx.spyAnswered = true;
+    if (why && !(ctx.lastChance && (have || ctx.spyAnswered))) return fail(why);
+    if (why) log(`ВНИМАНИЕ (последняя попытка, идём как есть): ${why} — остаются ${have ? 'бары из ветки data, они могли быть записаны до закрытия торгов' : 'бары, полученные этой ночью раньше'}`);
+    if (r.got.size) {
       const bs = applyBars(opts.data, r.got, { updated: day });
       log('бенчмарки:', JSON.stringify({ ...bs, tail: bs.tail.length }));
       if (bs.tail.length) log(tailNote(bs.tail));
     }
-    st.bench = true;
+    // Yahoo ответил рядом без бара дня подачи и у бенчмарков (22.12.2026) — запасной бар тем же шагом, что у бумаг дня, до определения D0; на
+    // последней попытке — и без ответа (остаётся Tiingo), как у бумаг дня
+    await fallbackD0(opts, ctx, r.got, benchLack(opts.data, day), day, 'бенчмарки');
+    // Шаг сделан, только когда бар дня подачи есть у обоих; нет — следующая попытка просит их заново (до 22.12.2026 шаг считался сделанным и
+    // без бара, и повторы до --until падали на d0Verdict, не спрашивая SPY). Список ждёт только бара SPY — по нему D0; ряд IWM в строки
+    // списка не входит, и без его бара список уходит.
+    const lack = benchLack(opts.data, day);
+    if (lack.includes('SPY') && !ctx.lastChance) return fail(`бара SPY за ${day} нет ни в ряду Yahoo, ни из запасных источников — D0 списка был бы на день раньше (повтор)`);
+    st.bench = !lack.length;
   }
 
   // Что докачать: бары D0 у бумаг дня и открытия дня входа у строк прошедших дней
@@ -681,8 +696,9 @@ export async function waitD0(opts, day, ctx, deadlineMs, { sleepFn = sleep, nowF
     }
     if (needBuild && pastDeadline('до пересборки')) break;
     if (needBuild) {
-      // пересборка: только расчёт, без отправки. Индекс уже подтверждён (или список по ленте) — SEC второй раз не спрашиваем.
-      st.index = true; st.built = false; st.published = true;
+      // пересборка: только расчёт, без отправки. Индекс уже подтверждён (или список по ленте) — SEC второй раз не спрашиваем; бенчмарки
+      // тоже: без бара IWM список уже ушёл, и сбой их запроса не должен держать пересборку.
+      st.index = true; st.bench = true; st.built = false; st.published = true;
       const b = await attempt(opts, day, ctx);
       if (!b.ok) { log(`пересборка не удалась (${b.why}) — повтор через ${opts.interval} с`); continue; }
       needBuild = false;
