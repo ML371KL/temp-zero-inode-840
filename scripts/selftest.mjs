@@ -6798,6 +6798,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
         // D0 вчерашнего списка — добранный день: его бумаги получают тот же день, а не уходят в «без цены»
         assert.deepEqual([m.days[1].date, m.days[1].rows.map(x => [x.t, x.px]), m.days[1].unpriced], [f.PD, [['PRVD', 100]], undefined], `${name}: вчерашний список`);
         for (const d of [f.data, gh]) assert.equal(readPriceCache(d, 'PRVD').some(x => x[0] === f.PD), true, name);
+        assert.deepEqual(readJson(join(f.work, 'plan.json')).papers, ['PRVD'], 'бумаги дня — отдельно: у них свои пороги');
         assert.deepEqual(f.calls.slice(want.length).sort(), [...want].sort(), 'GitHub спросил те же дни'); assert.ok(!g.out.includes('MKEY'));
       } finally { await f.close(); }
     }
