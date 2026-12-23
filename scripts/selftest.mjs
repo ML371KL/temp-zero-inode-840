@@ -24,7 +24,7 @@ import { cleanBotSplit, pickBotSplit, botSplitFresh, botRows, botExecLine, botBl
 import { attachBotSplit, attachBotSplitFile, BOT_SPLIT_FILE, BOT_SPLIT_MAX_BYTES } from './lib/botsplit.mjs';
 import { main as morningMain, liveVerdict, reconcileStage, d0Verdict } from './vps/morning-build.mjs';
 import { parseFeedJournal, loadFeed, pruneFeed, feedFile, reconcile, mergeFeedRows, parseAtom, filingPath } from './lib/feed.mjs';
-import { buildDay, buildDayFull, tradeResult, summarize, breadth, breadthCounts, bestRole, tagsOf, sessionOf, scoreOf, costOf, compareMain, prevDays } from './lib/morning.mjs';
+import { buildDay, buildDayFull, tradeResult, summarize, breadth, breadthCounts, bestRole, tagsOf, sessionOf, scoreOf, costOf, compareMain, prevDays, lagOf } from './lib/morning.mjs';
 import { HEALTH, healthY, healthDay, healthStep, nextStatus, healthTrace, signalHealth, looLimit } from './lib/morning.mjs';
 import { pickOpens, mergeOpens, nextTradingDay, opensOf, readOpens, writeOpens } from './lib/opens.mjs';
 import { nyWall, nyToMs } from './lib/nytime.mjs';
@@ -1446,7 +1446,7 @@ ok('compute: утренний список, счётчик D+1 и всплеск
 });
 
 // --- повтор (prev) сквозным прогоном: полная сборка и сборка на VPS (--only-morning) на одних данных дают одно и то же поле ---
-ok('compute: prev в строках morning.json — прошлый день подачи эмитента с покупкой от $10 тыс., прошедшей гейты; полная сборка = --only-morning', () => {
+ok('compute: prev в строках morning.json — прошлый день подачи эмитента с покупкой от $10 тыс., прошедшей гейты; полная сборка = --only-morning; то же — lag', () => {
   const P = join(TMP, '..', '.selftest-prev');
   rmSync(P, { recursive: true, force: true });
   mkdirSync(join(P, 'state'), { recursive: true });
@@ -1465,7 +1465,7 @@ ok('compute: prev в строках morning.json — прошлый день п�
       buy('P1', 444, addDaysIso(FA, -10), dir, 20000),                 // прошлое событие PRVA: $20 тыс., прошло гейты
       buy('P2', 444, addDaysIso(FA, -3), ceo, 50000, { fn: { b5: 1 } }), // плановая — гейт отсеивает, не считается
       buy('P3', 444, addDaysIso(FA, -2), ceo, 5000),                   // меньше $10 тыс. — не считается
-      buy('P4', 444, FA, ceo, 150000),
+      buy('P4', 444, FA, ceo, 150000, { tdate: FA }),                  // подана в день сделки: lag 0
       buy('P5', 444, FB, ceo, 150000),
       buy('P6', 555, addDaysIso(FB, -400), dir, 30000),
       buy('P7', 555, addDaysIso(FB, -366), dir, 30000),                // 366 дней — вне окна
@@ -1492,6 +1492,20 @@ ok('compute: prev в строках morning.json — прошлый день п�
     assert.ok(Object.keys(full).length >= 4);
     assert.deepEqual(Object.keys(lean).sort(), Object.keys(full).sort(), 'сборка на VPS видит те же строки');
     for (const k of Object.keys(full)) assert.equal(lean[k].prev, full[k].prev, 'prev ' + k + ': --only-morning против полной сборки');
+    // лаг подачи (поле lag, правило качества бота): 0 — только у покупки, поданной в день сделки; обе сборки — одно и то же
+    assert.equal(full[`${FA}|PRVA`].lag, 0, 'подана в день сделки');
+    for (const k of Object.keys(full)) {
+      if (k !== `${FA}|PRVA`) assert.ok(Number.isInteger(full[k].lag) && full[k].lag >= 1, 'lag ' + k + ': подана позже дня сделки');
+      assert.equal(lean[k].lag, full[k].lag, 'lag ' + k + ': --only-morning против полной сборки');
+    }
+    // пропал годовой файл сделок за разобранный квартал — prev неполон у обеих сборок сразу: лаг не пишется, бот ведёт день без правила
+    const Y = today.slice(0, 4);
+    writeJson(join(P, 'state', 'backfill.json'), { done: [`${Y}q1`] });
+    run('lost', ['--only-morning']); const lost = rowsOf('lost');
+    assert.deepEqual(Object.keys(lost).sort(), Object.keys(full).sort(), 'список прежний');
+    assert.ok(Object.values(lost).every(r => !('lag' in r) && 'prev' in r), `нет trades/${Y}.json.gz — поля lag нет ни у одной строки`);
+    writeJsonGz(join(P, 'trades', `${Y}.json.gz`), { v: SHARD_VERSION, trades: [], amend: [] });
+    run('back', ['--only-morning']); assert.equal(rowsOf('back')[`${FA}|PRVA`].lag, 0, 'файл на месте — поле снова есть');
   } finally { rmSync(P, { recursive: true, force: true }); }
 });
 
@@ -2216,6 +2230,27 @@ ok('повтор (prev): дни до прошлого дня подачи эми
   assert.equal(by('REP').prev, 4); assert.equal(by('NEW').prev, null);
   assert.ok(!('prev' in by('OLD')), 'нет поля во входе (старые вызовы, синтетика) — нет и в строке');
   assert.deepEqual(r.map(x => x.t), buildDayFull([{ ...base, cik: 1, t: 'REP' }, { ...base, cik: 1, t: 'REP', val: 3e4 }, { ...base, cik: 2, t: 'NEW' }, { ...base, cik: 3, t: 'OLD' }]).rows.map(x => x.t), 'prev не меняет ни состав, ни порядок');
+});
+ok('лаг подачи (lag): 0 — только в день сделки; у события — наименьший по прошедшим строкам от $10 тыс.; состав и порядок не меняет', () => {
+  assert.equal(lagOf('2026-12-21', '2026-12-21'), 0, 'подано в день сделки');
+  assert.equal(lagOf('2026-12-18', '2026-12-21'), 1, 'пятница → понедельник — один рабочий день');
+  assert.equal(lagOf('2026-12-17', '2026-12-21'), 2);
+  assert.equal(lagOf('2026-12-19', '2026-12-21'), 1, 'сделка датой выходного — не «в день сделки»');
+  assert.equal(lagOf('2026-12-22', '2026-12-21'), 1, 'дата сделки позже подачи (опечатка) — не «в день сделки»');
+  const base = { name: 'X', who: ['A'], role: 'C', officer: true, common: true, val: 2e5, dd: null, adv: 4e7, px: 20, drop: null, prev: null };
+  const rows = [
+    { ...base, cik: 1, t: 'MIX', lag: 2 }, { ...base, cik: 1, t: 'MIX', val: 3e4, lag: 0 },                        // меньшая покупка — в день сделки
+    { ...base, cik: 2, t: 'DROP', lag: 1 }, { ...base, cik: 2, t: 'DROP', lag: 0, drop: 'fund' },                   // отсеянная строка не в счёт
+    { ...base, cik: 3, t: 'TINY', lag: 1 }, { ...base, cik: 3, t: 'TINY', val: 5e3, lag: 0 },                       // мельче $10 тыс. — не в счёт
+    { ...base, cik: 4, t: 'PART', lag: 0 }, { ...base, cik: 4, t: 'PART', val: 3e4 },                               // у одной строки лага нет
+    { ...base, cik: 5, t: 'OLD' },
+  ];
+  const r = buildDayFull(rows).rows, by = t => r.find(x => x.t === t);
+  assert.equal(by('MIX').lag, 0); assert.equal(by('DROP').lag, 1); assert.equal(by('TINY').lag, 1);
+  assert.ok(!('lag' in by('PART')), 'лаг известен не у всех строк события — поля нет: бот ведёт день без правила');
+  assert.ok(!('lag' in by('OLD')), 'нет поля во входе — нет и в строке');
+  const strip = x => { const { lag, ...rest } = x; return rest; };
+  assert.deepEqual(r.map(strip), buildDayFull(rows.map(strip)).rows, 'lag не меняет ни состав, ни порядок, ни другие поля');
 });
 ok('утренний список (П11): скор совпадает с эталоном проверки (r14_rank.py) на 400 случайных событиях', () => {
   let seed = 20261104;
