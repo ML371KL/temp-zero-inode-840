@@ -7077,7 +7077,9 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   const { FEED } = await import('./lib/feed.mjs');
   const { barClosedAtMs } = await import('./lib/session.mjs');
   const ir = await import('./vps/intraday-ref.mjs');
+  const { readLows } = await import('./lib/prices.mjs');
   const ny = w => nyToMs(w);
+  const closeAt = d => ny(`${d}T${webCalendar.marketCloseEt(d)}`) / 1000;   // закрытие сессии дня d, с
 
   ok('контур B: время приёма формы в записи ленты — с секундами, у старых записей минутное', () => {
     assert.equal(acceptedMs({ acs: '2026-11-20T11:31:07' }), Date.parse('2026-11-20T16:31:07Z'));
@@ -7622,7 +7624,138 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.equal(await run('2'), 0); ref = readJson(file);
       assert.deepEqual([ref.n, ref.partial], [33, undefined], 'утренний запуск пересобрал справочник; одна бумага без бара неполным его не делает');
       assert.equal(ir.refReady(ref, { asOf, forDay: day }), true);
+      // Бара asOf в рядах нет, а котировка за него в тех же ответах есть (22.12.2026): справочник тот же, что по настоящим барам, вместе с минимумами дня
+      const book = async quoted => {
+        rmSync(file, { force: true });
+        for (const t of ['SPY', 'IWM', ...syms]) writePriceCache(data, t, readPriceCache(data, t).filter(r => r[0] < asOf));      // чистая копия ветки data
+        let n = 0;
+        const wk = await fakeWorker({ charts: Object.fromEntries(['SPY', 'IWM', ...syms].map(t => [t, from => {
+          n++;
+          const rows = ser(quoted ? before : asOf).map(r => [r[0], r[0] === asOf ? 61 : 60, r[0] === asOf ? 61 : 60, 1e6]).filter(r => r[0] >= from), c = chartOf(rows);
+          c.chart.result[0].indicators.quote[0].low = rows.map(r => r[1] * 0.85);
+          if (quoted) Object.assign(c.chart.result[0].meta, { regularMarketPrice: 61, regularMarketTime: closeAt(asOf), regularMarketVolume: 1e6, regularMarketDayLow: 61 * 0.85, regularMarketChangePercent: 100 / 60 });
+          return c;
+        }])) });
+        try { assert.equal(await ir.main(['--state', state, '--no-sync', '--once', '--now', nowIso, '--min-tickers', '2', '--no-forms-from'], { PAPER_URL: wk.base, PAPER_TOKEN: 'tok' }), 0, lines.join('\n')); }
+        finally { await wk.close(); }
+        assert.equal(n, 36, 'один проход');
+        return { ...readJson(file), built: null };
+      };
+      const q = await book(true);
+      assert.deepEqual([q.n, q.partial, q.tickers[9000].px, q.lows[`${syms[0]}|${asOf}`]], [34, undefined, 61, [51.85, 51]]);
+      assert.deepEqual(q, await book(false), 'тот же, что по настоящим барам');
+      const buy = [row({ cik: 9000, t: syms[0], px: 53, sh: 5000, tdate: asOf, fdate: day })], own = { 9000: { ...q.tickers[9000], fpi: undefined } };
+      const why = lows => { const r = evalEvent({ ...q, tickers: own, lows }, day, 9000, buy, new OwnerGroups(q)); return r.why ?? r.kind; };
+      assert.deepEqual([why(q.lows), why({})], ['sig', 'gates:discount'], 'покупка в день asOf на 13% ниже закрытия, но внутри диапазона дня: без минимума из котировки сигнала не было бы');
     } finally { console.log = orig; await api.close(); rmSync(base, { recursive: true, force: true }); }
+  });
+
+  // Шаг баров справочника без расчёта (задание 23.12.2026): 40 бумаг, ряды в копии данных — по день перед asOf, у SPY и IWM тоже. answer(sym, время) —
+  // что отвечает источник: 'bar' — ряд с баром asOf, null — нет ответа, иначе ряд без него и котировка [цена, время, изменение, %]
+  const barStep = async (wall, answer, body) => {
+    const data = join(ROOT, '.selftest-intraday5'), { asOf, forDay } = refDays(ny(wall), wall.slice(0, 10), barClosedAtMs), prev = prevMarketDay(asOf);
+    rmSync(data, { recursive: true, force: true });
+    const syms = Array.from({ length: 40 }, (_, i) => 'LT' + String.fromCharCode(65 + (i % 26)) + (i < 26 ? 'A' : 'B')), all = ['SPY', 'IWM', ...syms];
+    const hist = bizDays(addDaysIso(asOf, -60), prev).filter(d => !isMarketClosed(d)).map(d => [d, 100, 100, 1e6]);
+    for (const t of all) writePriceCache(data, t, hist);
+    const ctx = { stage: { sync: true, forms: true, built: true }, universe: Object.fromEntries(syms.map(t => [t, prev])) }, lines = [], orig = console.log;
+    // попытка в момент w -> { ok, why, asked: кого спросили }
+    const step = async (w, lastChance = false) => {
+      const asked = []; ctx.lastChance = lastChance;
+      const fetchBarsImpl = async (url, token, items) => {
+        const got = new Map(), failed = {};
+        for (const { sym, from } of items) {
+          asked.push(sym);
+          const a = answer(sym, w), c = chartOf([...hist, ...(a === 'bar' ? [[asOf, 102, 102, 1e6]] : [])].filter(r => r[0] >= from));
+          if (Array.isArray(a)) Object.assign(c.chart.result[0].meta, { regularMarketPrice: a[0], regularMarketTime: a[1], regularMarketChangePercent: a[2] ?? 1, regularMarketVolume: 1e6, regularMarketDayLow: a[0] - 1 });
+          if (a) got.set(sym, parseYahooChart(c)); else failed[sym] = 'HTTP 500';
+        }
+        return { got, failed, limited: false };
+      };
+      return { ...await ir.attempt({ data, noSync: true, token: 'tok', minTickers: 10 }, { asOf, forDay }, ctx, { fetchBarsImpl, nowMs: () => ny(w) }), asked };
+    };
+    console.log = (...x) => { lines.push(x.join(' ')); };
+    try { await body({ step, ctx, lines, syms, all, asOf, prev, last: t => readPriceCache(data, t).at(-1), put: (t, r) => writePriceCache(data, t, [...hist, r]), opens: () => readOpens(data), lows: () => readLows(data) }); }
+    finally { console.log = orig; rmSync(data, { recursive: true, force: true }); }
+  };
+
+  await okAsync('контур B: бара asOf нет ни у кого, и у SPY с IWM тоже — берётся из котировки того же ответа с первой попытки; сокращённый день, праздники, стык лет, Страстная пятница', async () => {
+    for (const [wall, day, before] of [['2026-12-22T23:52', '2026-12-22', '2026-12-21'], ['2026-12-23T07:00', '2026-12-22', '2026-12-21'], ['2026-12-24T23:52', '2026-12-24', '2026-12-23'],
+      ['2026-12-28T07:00', '2026-12-24', '2026-12-23'], ['2026-11-27T23:52', '2026-11-27', '2026-11-25'], ['2026-12-28T23:52', '2026-12-28', '2026-12-24'], ['2026-12-31T23:52', '2026-12-31', '2026-12-30'],
+      ['2027-01-04T07:00', '2026-12-31', '2026-12-30'], ['2027-01-04T23:52', '2027-01-04', '2026-12-31'], ['2027-01-19T23:52', '2027-01-19', '2027-01-15'], ['2027-03-26T23:52', '2027-03-25', '2027-03-24'], ['2027-03-29T23:52', '2027-03-29', '2027-03-25']])
+      await barStep(wall, () => [101, closeAt(day)], async ({ step, ctx, lines, all, asOf, prev, last, opens }) => {
+        assert.deepEqual([asOf, prev], [day, before], wall);
+        const r = await step(wall);
+        assert.deepEqual([r.ok, r.asked.length, ctx.fresh, ctx.partial], [true, 42, 40, false], wall + ': ' + r.why);
+        for (const t of all) assert.deepEqual(last(t), [day, 101, 101, 1e6], `${wall} ${t}`);
+        assert.equal(opensOf(opens(), 'SPY', day), null, 'открытия у запасного бара нет');
+        assert.equal(lines.filter(l => l.includes(`${day}: бар D0 из котировки Yahoo (ряд без него у 42 бумаг): взят у 42`)).length, 1, lines.join('\n'));
+      });
+  });
+
+  await okAsync('контур B: чужая котировка бара asOf не даёт — другой день, до закрытия (12:59 в сокращённый день), скачок цены, другая бумага; сбой у одной бумаги остальным не мешает', async () => {
+    const W = '2026-12-24T23:52', D = '2026-12-24', t = closeAt(D);
+    for (const [name, a] of [['прошлый день', [101, closeAt('2026-12-23')]], ['12:59', [101, t - 60]], ['скачок', [150, t, 50]], ['закрытие накануне не сходится', [101, t, -20]]])
+      await barStep(W, sym => (/SPY|IWM/.test(sym) ? 'bar' : a), async ({ step, lines, last, prev }) => {
+        const r = await step(W);
+        assert.equal(r.ok, false, name); assert.match(r.why, /свежий бар 2026-12-24 только у 0 из 40 бумаг/);
+        assert.equal(last('LTAA')[0], prev, name);
+        assert.ok(lines.some(l => /взят у 0; не взят у 40 \(/.test(l)), 'в журнале — почему: ' + lines.join('\n'));
+      });
+    await barStep(W, sym => (sym === 'LTAA' ? [101, 1e300] : 'bar'), async ({ step, ctx, lines }) => {
+      const r = await step(W);
+      assert.deepEqual([r.ok, ctx.fresh, ctx.partial, lines.filter(l => /запасной бар 2026-12-24 — сбой шага/.test(l)).length], [true, 39, false, 1], lines.join('\n'));
+    });
+  });
+
+  await okAsync('контур B: повторы — бумаги без бара asOf переспрашиваются, только если их необычно много, не чаще раза в 20 минут и не на последней попытке; SPY — каждую попытку; пришёл бар или котировка — справочник полный', async () => {
+    const W = '2026-12-22T23:52', D = '2026-12-22', old = [101, closeAt('2026-12-21')], at = (m, d0 = W) => { const x = new Date(Date.parse(d0 + 'Z') + m * 60e3); return x.toISOString().slice(0, 16); };
+    const bench = s => s === 'SPY' || s === 'IWM';
+    // запасной бар из ветки data: настоящий ряд его заменяет; ряда ещё нет — бар остаётся, а минимум дня, которого в ветке нет, даёт котировка
+    await barStep(W, sym => (sym === 'LTAA' ? [101, closeAt(D)] : 'bar'), async ({ step, put, last, lows }) => {
+      for (const t of ['SPY', 'LTAA', 'LTBA']) put(t, [D, 101, 101, 9e5]);
+      assert.equal((await step(W)).ok, true);
+      assert.deepEqual([last('SPY'), last('LTBA'), last('LTAA')], [[D, 102, 102, 1e6], [D, 102, 102, 1e6], [D, 101, 101, 9e5]]);
+      assert.deepEqual(lows().get(`LTAA|${D}`), [100]);
+    });
+    // обычная ночь: у одной бумаги из сорока бара нет (торги остановлены) — готово с первой попытки, в журнале ничего нового
+    await barStep(W, sym => (sym === 'LTAA' ? old : 'bar'), async ({ step, ctx, lines, last }) => {
+      const r = await step(W);
+      assert.deepEqual([r.ok, r.asked.length, ctx.fresh, ctx.partial, lines.length], [true, 42, 39, false, 3], lines.join('\n'));
+      assert.equal(last('LTAA')[0], '2026-12-21');
+    });
+    // день пришёл в 00:03: спрошены только бумаги без бара и только через 20 минут после прошлого прохода; бар пришёл рядом или котировкой
+    for (const come of ['bar', [102, closeAt(D)]]) await barStep(W, (sym, w) => (bench(sym) || sym === 'LTAB' || (sym !== 'LTAA' && w >= at(11)) ? (sym === 'LTAB' || bench(sym) ? 'bar' : come) : old), async ({ step, ctx, syms, last }) => {
+      assert.deepEqual([(await step(W)).ok, ctx.fresh], [false, 1]);
+      for (const m of [5, 10, 15, 19]) assert.deepEqual((await step(at(m))).asked, [], `${m} мин`);
+      const r = await step(at(20));
+      assert.deepEqual(r.asked, syms.filter(t => t !== 'LTAB'), 'с баром не переспрашиваются');
+      assert.deepEqual([r.ok, ctx.fresh, ctx.partial, last('LTBA')[1]], [true, 39, false, 102], r.why);
+    });
+    // за ночь — не больше пяти проходов, за утро — двух; на последней попытке собирается то, что есть, без переспроса
+    for (const [wall, min, max] of [[W, 90, 5], ['2026-12-23T07:00', 45, 2]]) await barStep(wall, sym => (bench(sym) || sym < 'LTVA' && sym[3] === 'A' ? 'bar' : old), async ({ step, ctx }) => {
+      let passes = 0, r;
+      for (let m = 0; m < min; m += 5) {
+        r = await step(at(m, wall), m + 5 >= min);
+        if (r.asked.length) passes++;
+        assert.equal(r.ok, m + 5 >= min, `${m} мин`);
+      }
+      assert.deepEqual([passes, r.asked.length, ctx.fresh, ctx.partial], [max, 0, 21, true], wall);
+    });
+    // ответа нет — просим каждую попытку, как раньше; ответ пришёл без бара — ждём 20 минут от него
+    await barStep(W, (sym, w) => (bench(sym) ? 'bar' : w < at(10) ? null : w < at(25) ? old : 'bar'), async ({ step }) => {
+      assert.match((await step(W)).why, /источник цен ответил только по 0\.0%/);
+      assert.equal((await step(at(5))).asked.length, 40); assert.equal((await step(at(10))).asked.length, 40);
+      assert.equal((await step(at(25))).asked.length, 0);
+      assert.deepEqual([(await step(at(30))).ok], [true]);
+    });
+    // у SPY нет ни бара, ни котировки дня: его просит каждая попытка, бумаги с баром — нет
+    await barStep(W, (sym, w) => (sym === 'SPY' && w < at(10) ? old : 'bar'), async ({ step }) => {
+      assert.match((await step(W)).why, /у SPY нет бара 2026-12-22/);
+      assert.deepEqual((await step(at(5))).asked, ['SPY']);
+      const r = await step(at(10), true);
+      assert.deepEqual([r.ok, r.asked], [true, ['SPY']], 'и на последней попытке');
+    });
   });
 
   // Жёсткий срок утреннего справочника (независимая проверка 22.11.2026): расчёт до 3 ГБ не должен прийтись на старт дня бота
