@@ -36,5 +36,8 @@
   ```
 - Запустить сейчас настоящую сборку: `sudo systemctl start insider840-morning` (день уже собран — скрипт скажет и выйдет; чтобы пересобрать, удалить `/var/lib/insider840-morning/done/ДАТА.json`).
 - Остановить: `sudo systemctl disable --now insider840-morning.timer` — ежедневная сборка на GitHub продолжает работать как раньше.
+- Последний запасной источник баров, Massive (`docs/СБОРКА-НА-VPS.md`): включить у списка — `MASSIVE_LIST=1` в `/usr/local/etc/insider840-morning/env`
+  и в тот же день переменная `MASSIVE_LIST` = `1` с секретом `MASSIVE_API_KEY` в репозитории GitHub; выключить — убрать и то и другое. Ключ — в соседнем
+  `massive.env`. Проверка: `sudo grep -c '^MASSIVE_LIST=1$' /usr/local/etc/insider840-morning/env` — 1.
 - Сменить токен: `wrangler secret put PAPER_TOKEN` и новое значение в `/usr/local/etc/insider840-morning/env` на VPS.
 - Сбросить рабочую копию данных: `sudo rm -rf /var/lib/insider840-morning/repo` — следующий запуск загрузит ветку заново (~13 с).

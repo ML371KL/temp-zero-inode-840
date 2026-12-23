@@ -31,6 +31,7 @@
 // вчерашних сделок к IWM и SPY в такую ночь нет, пока Yahoo не отдаст настоящий ряд, — как и без запасного бара.
 //
 // Справочник контура B (scripts/vps/intraday-ref.mjs) берёт бар последнего закрытого дня тем же первым слоем; Tiingo он не спрашивает.
+// Оба слоя закрывают один день; несколько пропущенных дней подряд и дыры внутри ряда — lib/massive.mjs, после них.
 import { readPriceCache, writePriceCache, turnover20 } from './prices.mjs';
 import { applyLows } from './bars.mjs';
 import { nyWall } from './nytime.mjs';
@@ -54,6 +55,9 @@ export const D0FILL = {
 
 // Бенчмарки без бара за день подачи day; биржа в этот день не торговала (Страстная пятница) — бара и не должно быть, список пуст
 export const benchLack = (dataDir, day) => (isMarketClosed(day) ? [] : OPENS_BENCH.filter(b => !(readPriceCache(dataDir, b) ?? []).some(x => x[0] === day)));
+
+// Могла ли бумага без бара D0 войти в список: цена и оборот по последнему бару копии — от порогов запасного бара; ряда нет — могла
+export const couldList = (dataDir, sym, p = D0FILL) => { const s = readPriceCache(dataDir, sym), i = (s?.length ?? 0) - 1; return i < 0 || (s[i][1] >= p.minPx1 && turnover20(s, i) >= p.minDv1); };
 
 // Тикер панели -> символ Tiingo: класс акций через дефис (BRK.B -> BRK-B), как и у Yahoo
 export const tiingoSymbol = t => String(t).trim().toUpperCase().replace(/\./g, '-');

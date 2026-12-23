@@ -9,6 +9,8 @@ User=dash
 Group=dash
 WorkingDirectory=/srv/dash/repo-840
 EnvironmentFile=/usr/local/etc/insider840-morning/env
+# Ключ последнего запасного источника баров (MASSIVE_API_KEY); сборка списка берёт его, только когда в env стоит MASSIVE_LIST=1
+EnvironmentFile=-/usr/local/etc/insider840-morning/massive.env
 Environment=NODE_ENV=production
 # git и Node пишут только сюда (ProtectHome и ProtectSystem=strict закрывают остальное)
 Environment=HOME=/var/lib/insider840-morning

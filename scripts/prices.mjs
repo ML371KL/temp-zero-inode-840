@@ -23,7 +23,8 @@ import { fetchSymbolRanges, writeSymbolRanges, loadSymbolRanges } from './lib/sy
 import { loadAllTrades, loadTickerRef, resolveTicker, classFetchTickers, issuerCategory, plausibleTicker, exchangeCounts } from './lib/universe.mjs';
 import { openBarDay, dropOpenBars } from './lib/session.mjs';
 import { nyWall } from './lib/nytime.mjs';
-import { benchLack, fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from './lib/d0fill.mjs';
+import { benchLack, couldList, fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from './lib/d0fill.mjs';
+import { MASSIVE, massiveListKey, massiveSource, massiveFill, massiveNote } from './lib/massive.mjs';
 import { prevMarketDay } from './lib/intraday.mjs';
 import { isNonCommon } from './lib/gates.mjs';
 import { MORNING } from './lib/morning.mjs';
@@ -238,7 +239,8 @@ for (let qi = 0; qi < list.length || !staleQueued; qi++) {
 // обыкновенных акциях, тикер строки и кандидаты в класс; кого из них спрашивать, решает общий отбор lib/d0fill.mjs (оборот и цена по D−1).
 // D0 — как d0Of в compute.mjs: последний бар SPY не позже дня подачи и не старше четырёх дней, поэтому запасной бар сначала берут сами SPY и
 // IWM (benchLack; задание 22.12.2026): без бара дня у SPY D0 стал бы прошлым днём, а бар за него есть у всех. Незакрытый день не трогаем
-// (правило lib/session.mjs). Без TIINGO_TOKEN работает только слой 1.
+// (правило lib/session.mjs). Без TIINGO_TOKEN работает только слой 1. Слой 3 — сводки рынка Massive (lib/massive.mjs), если он включён
+// (MASSIVE_LIST=1 и ключ): все пропущенные дни, а не только D0, — тот же шаг с теми же порогами, что у сервера (massiveDays там же).
 const TIINGO_TOKEN = process.env.TIINGO_TOKEN ?? '';
 // Повтор сорвавшихся запросов к Tiingo: у сервера есть круги дозапроса, у GitHub — один вызов; повтор один, через паузу (ревью 1, находка 4)
 const D0_RETRY_MS = Number(process.env.D0_RETRY_MS ?? 45000);
@@ -260,12 +262,26 @@ async function fillD0(need, d0, prev, { d0Trades = new Set(), where = '' } = {})
   }
   if (lows) console.log(`[prices] минимум дня D0 из запасного источника записан у ${lows} бумаг (гейт «скидка к рынку»)`);
 }
+const MASSIVE_KEY = massiveListKey(process.env, m => console.log(`[prices] ${m}`));
+const massive = MASSIVE_KEY ? massiveSource({ key: MASSIVE_KEY, base: process.env.MASSIVE_URL || MASSIVE.base, wait: true }) : null;
+// Бумагам syms — пропущенные дни по day из сводок Massive; не отдано — один повтор через минуту (лимит — на аккаунт, 5 запросов в минуту).
+// tradesOn(день) — бумаги со сделкой в этот день: им нужен минимум дня
+async function massiveDays(syms, day, { min = MASSIVE.listMin, where = '', tradesOn = () => new Set() } = {}) {
+  for (let round = 1; massive && syms.length && round <= 2; round++) {
+    const r = await massiveFill(DATA, massive, { syms, upTo: day, must: syms.filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === day)), min, splits, lowsNeed: tradesOn });
+    if (!r) return;
+    console.log(`[prices] ${where}${round > 1 ? 'повтор: ' : ''}${massiveNote(r)}`);
+    if (!Object.keys(r.why).length || r.off || round === 2) return;
+    await new Promise(res => setTimeout(res, Number(process.env.D0_RETRY_MS ?? MASSIVE.minuteMs)));
+  }
+}
 if (MODE === 'daily' && !OPENS_ONLY) {
   // Сбой шага прогон не роняет: бумаги без бара остаются «без цены», как до правки (ревью 1, находка 8)
   try {
     const fd = latestFilingDays(trades, 1)[0];
-    if (fd && openBarDay(nowMs()) !== fd && benchLack(DATA, fd).length) {
-      await fillD0(benchLack(DATA, fd), fd, prevMarketDay(fd), { where: 'бенчмарки: ' });
+    if (fd && openBarDay(nowMs()) !== fd) {
+      if (benchLack(DATA, fd).length) await fillD0(benchLack(DATA, fd), fd, prevMarketDay(fd), { where: 'бенчмарки: ' });
+      await massiveDays(OPENS_BENCH, fd, { min: 1, where: 'бенчмарки: ' });
       if (benchLack(DATA, fd).includes('SPY')) {
         const why = `СПИСОК ПО ЦЕНАМ ПРОШЛОГО ДНЯ — бара SPY за день подачи ${fd} нет ни в ряду Yahoo, ни из запасных источников: D0 списка — ${readPriceCache(DATA, 'SPY')?.findLast(x => x[0] <= fd)?.[0] ?? 'нет'}`;
         console.log(`::warning::${why}`);
@@ -277,17 +293,18 @@ if (MODE === 'daily' && !OPENS_ONLY) {
     const d0 = iD > 0 && spyS[iD][0] >= addDaysIso(fd, -4) ? spyS[iD][0] : null;
     if (d0 && openBarDay(nowMs()) !== d0) {
       const prev = spyS[iD - 1][0];
-      const day = new Set(), d0Trades = new Set();
+      const day = new Set(), tradesOn = new Map();   // бумаги дня; дата сделки -> бумаги (минимум дня сделки нужен гейту «скидка к рынку»)
       for (const r of trades) {
         if (r.code !== 'P' || r.fdate !== fd || !(r.val >= MORNING.minVal) || isNonCommon(r.sec)) continue;
         if (issuerCategory(r, ref, symRanges) === 'otc') continue;
         for (const x of [resolveTicker(r, ref), ...classFetchTickers(r, ref, symRanges)]) if (plausibleTicker(x)) {
           day.add(x);
-          if (r.tdate === d0) d0Trades.add(x);   // сделка в день D0: минимум дня D0 нужен гейту «скидка к рынку»
+          (tradesOn.get(r.tdate) ?? tradesOn.set(r.tdate, new Set()).get(r.tdate)).add(x);
         }
       }
       const need = [...day].filter(t => !(readPriceCache(DATA, t) ?? []).some(x => x[0] === d0));
-      if (need.length) await fillD0(need, d0, prev, { d0Trades });
+      if (need.length) await fillD0(need, d0, prev, { d0Trades: tradesOn.get(d0) });
+      await massiveDays([...day].filter(t => couldList(DATA, t)), d0, { tradesOn: d => tradesOn.get(d) ?? new Set() });
     }
   } catch (e) {
     // аннотация GitHub Actions: сбой видно в сводке прогона, а не только в журнале шага (повторное ревью 1, б)
