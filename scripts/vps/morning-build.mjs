@@ -588,7 +588,11 @@ export async function attempt(opts, day, ctx) {
 
   // Список, которого до 22.12.2026 не было бы (benchApart), отправляется только полным. Бот торгует пересечение: бумага, у которой цены нет на
   // сервере, а у GitHub есть, выпала бы из плана с красным «только в одном источнике»; без списка сервера бот берёт список GitHub целиком.
+  // А когда список GitHub за день по ценам этого же дня уже на странице, свой не нужен и полным: без ответа источника у бумаги нет минимумов
+  // дня сделки, ряд мог отстать на недели, и гейты снимают покупку молча — в «без цены» её нет (третье ревью #43, п. 1). Список GitHub по
+  // ценам прошлого дня (D0 — по SPY, а бара SPY ему не досталось) не в счёт: наш лучше.
   if (ctx.benchApart && !st.published) {
+    if (await githubBuilt(opts, day, fetch, { pricesOf: day }) === true) return fail('SPY и IWM этой ночью вместе не ответили, а список GitHub за день уже собран — бот берёт его целиком, свой не отправляю');
     const holes = ctx.unpricedD0.filter(sym => couldList(opts.data, sym));
     if (holes.length) return fail(`SPY и IWM этой ночью вместе не ответили, а у ${holes.length} бумаг дня, которые могли войти в список, нет цены (${holes.slice(0, 8).join(', ')}${holes.length > 8 ? '…' : ''}) — неполный список не отправляю`);
   }
@@ -644,14 +648,15 @@ export function d0WaitOff(opts) {
   if (opts.letters && !opts.noLetter) return 'письма идут с сервера (TELEGRAM_* в env): письмо уже ушло со списком без бумаги, уточнения «список изменён» не было бы';
   return null;
 }
-// Список GitHub за день уже на странице? true — да; false — нет; null — не узнать (сеть): тогда решает только время
-export async function githubBuilt(opts, day, fetchImpl = fetch) {
+// Список GitHub за день уже на странице? true — да; false — нет; null — не узнать (сеть): тогда решает только время. pricesOf — годится
+// только список с ценами не старше этого дня
+export async function githubBuilt(opts, day, fetchImpl = fetch, { pricesOf = null } = {}) {
   try {
     // метка в адресе — мимо кэша CDN GitHub Pages (около 10 минут): после внеплановой сборки GitHub страница иначе отдавала бы старый список
     const r = await fetchImpl(`${opts.pagesUrl}/data/morning.json?t=${Date.now()}`, { headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(15000) });
     if (!r.ok) return null;
     const m = await r.json();
-    return m?.builder === 'github' && typeof m.listFor === 'string' && m.listFor >= day;
+    return m?.builder === 'github' && typeof m.listFor === 'string' && m.listFor >= day && (!pricesOf || m.pricesAsOf >= pricesOf);
   } catch { return null; }
 }
 

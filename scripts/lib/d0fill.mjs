@@ -95,7 +95,9 @@ export function fillD0FromQuotes(dataDir, got, syms, d0, prevDay, p = D0FILL) {
   for (const sym of new Set(syms ?? [])) {
     const res = got?.get(sym);
     const cached = readPriceCache(dataDir, sym);
-    const v = d0BarFromQuote(res?.quote, d0, cached, prevDay, res?.splits, p);
+    let v;
+    // невозможная котировка (время 1e300) роняет расчёт дня — она лишает бара только свою бумагу, а не всех (ревью #44, п. 3)
+    try { v = d0BarFromQuote(res?.quote, d0, cached, prevDay, res?.splits, p); } catch (e) { v = { why: `котировка не читается (${e.message})` }; }
     if (!v.bar) { out.rejected[sym] = v.why; continue; }
     writePriceCache(dataDir, sym, [...cached, v.bar]);
     out.filled.push(sym);
@@ -114,7 +116,8 @@ export function quoteVsBar(got, d0, tol = 0.005, p = D0FILL) {
   for (const [sym, res] of got ?? []) {
     const bar = res?.series?.find(x => x[0] === d0), q = res?.quote;
     if (!bar || !q || !close) continue;
-    const wall = nyWall(q.time * 1000);
+    let wall;
+    try { wall = nyWall(q.time * 1000); } catch { continue; }      // невозможное время: сверка — справочная, сборку не роняет
     if (wall.slice(0, 10) !== d0 || wall.slice(11, 16) < close) continue;
     out.total++;
     if (Math.abs(q.price / bar[1] - 1) > tol) out.off.push([sym, q.price, bar[1]]);

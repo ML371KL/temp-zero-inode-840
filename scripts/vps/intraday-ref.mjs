@@ -23,7 +23,7 @@
 //      остальные — по 150 за прогон). Бар незакрытого дня не берётся (lib/session.mjs). Тот же ответ несёт минимумы дня — они
 //      дописываются в копию слоя reference/lows.csv.gz за последние дни (отсев «скидка к рынку»). Бумаге, которой Yahoo ответил рядом
 //      без бара asOf, бар берётся из котировки того же ответа (quoteBars); без бара осталось больше 3% вселенной — эти бумаги
-//      переспрашиваются (REF.retryMin), а на последней попытке справочник собирается неполным.
+//      переспрашиваются (REF.retryMin), а когда ещё одного прохода не успеть, справочник собирается неполным.
 //   5. compute --only-morning --intraday-ref: справочник считает сам compute своими функциями (цена, оборот, просадка, признаки
 //      отсевов, пометка иностранных эмитентов). Его morning.json остаётся в рабочем каталоге и никуда не уходит.
 //   6. проверка и атомарная установка $STATE/ref/<день сигнала>.json (читает процесс сигналов signal-watch.mjs).
@@ -161,15 +161,16 @@ export function closedOnly(res, asOf, nowMs) {
 // Бар asOf бумагам, которым Yahoo ответил рядом без него, — из котировки того же ответа, с теми же проверками, что у списка (lib/d0fill.mjs,
 // слой 1; Tiingo не спрашивается — его лимит общий со списком). Минимум дня — оттуда же, и тем, у кого бар asOf уже лежит в ветке data
 // (запасной, от прогона GitHub): без минимума отсев «скидка к рынку» счёл бы любую покупку дня asOf на 8% ниже закрытия сделкой ниже дневного
-// диапазона. Сбой шага сборку не роняет: бумаги остаются без бара. -> { filled, note: строка журнала или null }
+// диапазона. Сбой шага сборку не роняет: бумаги остаются без бара; котировка, на которой расчёт падает, лишает бара только свою бумагу
+// (ревью #44, п. 3; там же — fillD0FromQuotes). -> { filled, note: строка журнала или null }
 function quoteBars(data, got, asOf) {
   try {
     const prev = prevMarketDay(asOf), late = [...got].filter(([, res]) => res.series?.at(-1)?.[0] !== asOf), lows = {};
     const bare = late.map(x => x[0]).filter(sym => lastBar(data, sym) !== asOf);
-    for (const [sym, res] of late) {
+    for (const [sym, res] of late) try {
       const { low } = d0BarFromQuote(res.quote, asOf, readPriceCache(data, sym)?.filter(x => x[0] < asOf), prev, res.splits);
       if (low) lows[sym] = [low, res.lows?.find(x => x[0] === prev)?.[1] ?? null];
-    }
+    } catch { /* причина — в строке о котировках */ }
     const q = fillD0FromQuotes(data, got, bare, asOf, prev);
     applyD0Lows(data, asOf, prev, lows, new Set(Object.keys(lows)));
     return { filled: q.filled.length, note: quoteFillNote(q, bare.length) };
@@ -284,9 +285,11 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
     if (share < REF.freshShare) log('ВНИМАНИЕ (последняя попытка, идём как есть): бумаги без свежего бара в справочник не попадут и сигнала не дадут');
     // Источник ответил, но без бара asOf сразу у многих (22.12.2026; обычно он есть у 99,6% вселенной) — это опоздание Yahoo, а не остановка
     // торгов. Раньше такой ночью шаг останавливала проверка SPY выше; теперь бар SPY может быть запасным (lib/d0fill.mjs, из ветки data).
-    // Котировка бара не дала — ждём и переспрашиваем; на последней попытке: бумаг меньше порога — расчёт не начинаем, больше, но не все —
-    // справочник неполный, утренний запуск его пересоберёт.
-    if ((ctx.lack && !ctx.lastChance) || ctx.fresh < opts.minTickers) return fail(`свежий бар ${asOf} только у ${ctx.fresh} из ${names.length} бумаг: источник цен день ещё не отдал`);
+    // Котировка бара не дала — ждём и переспрашиваем, пока до последней попытки успеет ещё один проход; дальше ждать нечего, и у расчёта остаются
+    // запасные попытки (ревью #44, п. 2). Бумаг меньше порога — расчёт не начинаем, больше, но не все — справочник неполный, утренний запуск
+    // его пересоберёт.
+    const more = !ctx.lastChance && !(ctx.lackMs + REF.retryMin * 60e3 >= ctx.untilMs - opts.interval * 1000);
+    if ((ctx.lack && more) || ctx.fresh < opts.minTickers) return fail(`свежий бар ${asOf} только у ${ctx.fresh} из ${names.length} бумаг: источник цен день ещё не отдал`);
     ctx.partial = Math.min(share, ctx.fresh / names.length) < REF.freshShare;
     st.bars = true;
   }
@@ -304,9 +307,18 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
     const ref = readJson(tmp, null);
     const bad = !ref ? 'файл не записан' : ref.v !== SIGNAL.v ? `версия ${ref.v}` : ref.asOf !== asOf ? `бары по ${ref.asOf}, а нужен ${asOf}` : ref.for !== forDay ? `день ${ref.for}` : !(ref.n >= opts.minTickers) ? `бумаг ${ref.n}, меньше ${opts.minTickers}` : null;
     if (bad) { try { unlinkSync(tmp); } catch { /* нет файла */ } return fail(`справочник не годен: ${bad}`); }
+    // Годный справочник этого же дня худшим не заменяется: негодным — никогда, неполным — если в лежащем бумаг больше (ревью #44, п. 1)
+    const file = join(opts.refDir, `${forDay}.json`), lying = readJson(file, null);
+    if (lying?.asOf === asOf && refProblem(lying, forDay) === null && (refProblem(ref, forDay) !== null || (ctx.partial && lying.n > ref.n))) {
+      unlinkSync(tmp);
+      log(`новый справочник хуже лежащего (${refProblem(ref, forDay)?.text ?? `неполный, бумаг ${ref.n} против ${lying.n}`}) — остаётся лежащий`);
+      ctx.problem = null; ctx.summary = { for: forDay, asOf, n: lying.n, kept: true };
+      st.built = true;
+      return { ok: true };
+    }
     // неполная вселенная (источник цен ответил не по всем бумагам) — пометка: утренний повтор такой справочник пересоберёт
     if (ctx.partial) writeJson(tmp, { ...ref, partial: true });
-    renameSync(tmp, join(opts.refDir, `${forDay}.json`));
+    renameSync(tmp, file);
     ctx.problem = refProblem(ref, forDay);
     ctx.summary = { for: forDay, asOf, n: ref.n, universe: names.length, formsThrough: ref.formsThrough ?? null, fpiWarn: ref.fpiWarn?.length ?? 0, ...(ctx.partial ? { partial: true } : {}) };
     log(`справочник на ${forDay} по барам ${asOf}: бумаг ${ref.n}${ref.fpiWarn?.length ? `; ВНИМАНИЕ, справочники иностранных эмитентов не готовы — сигналов в этот день не будет: ${ref.fpiWarn.join('; ')}` : ''}`);
@@ -344,7 +356,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   log(`день сигнала ${days.forDay}, бары по ${days.asOf}; ${nyWall(nowMs()).slice(0, 16)} ET, не дольше ${maxMin} мин`);
   const untilMs = Date.now() + maxMin * 60e3;
   // утренний запуск: жёсткий срок расчёта (по часам --now, если они заданы)
-  const ctx = { stage: {}, lastChance: false, summary: null, deadlines: morningDeadlines(nowMs()) };
+  const ctx = { stage: {}, lastChance: false, summary: null, untilMs: nowMs() + maxMin * 60e3, deadlines: morningDeadlines(nowMs()) };
   if (ctx.deadlines && fixed !== null) ctx.deadlines.killBy = Date.now() + (ctx.deadlines.killBy - fixed);
   for (let n = 1; ; n++) {
     ctx.lastChance = opts.once || Date.now() + opts.interval * 1000 >= untilMs;
