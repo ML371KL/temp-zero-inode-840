@@ -1,0 +1,12 @@
+# Воркер страницы панели 840: /live — живые цены, /feed — результат бота. От radar840-quotes (утренний список для бота) не зависит.
+name = "radar840-panel"
+main = "index.js"
+compatibility_date = "2026-05-01"
+workers_dev = true
+
+[[r2_buckets]]
+binding = "STORE"
+bucket_name = "radar840-panel"
+
+[observability]
+enabled = true

@@ -8,3 +8,7 @@ node_modules/
 /site-holdout/
 /data-search/
 /site-search/
+
+# локальный прогон воркеров
+.dev.vars
+.wrangler/

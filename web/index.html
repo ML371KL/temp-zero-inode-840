@@ -3,10 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<title>Инсайдерский радар — SEC Form 4</title>
-<link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'&gt;&lt;text y='.9em' font-size='90'&gt;📡&lt;/text&gt;&lt;/svg&gt;">
-<link rel="stylesheet" href="style.css">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>Инсайдерский радар</title>
+<link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'&gt;&lt;rect width='32' height='32' fill='%23031014'/&gt;&lt;g fill='none' stroke='%2367b8ff'&gt;&lt;circle cx='16' cy='16' r='12' stroke-opacity='.5'/&gt;&lt;circle cx='16' cy='16' r='6' stroke-opacity='.7'/&gt;&lt;path d='M16 16 24 7' stroke-width='2.4'/&gt;&lt;/g&gt;&lt;circle cx='21' cy='20' r='2.4' fill='%2371f6ff'/&gt;&lt;/svg&gt;">
+<link rel="preload" href="geist-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css?v=20261224k">
+  <!-- Один выпуск — одна метка у всех файлов: браузер не смешает новую страницу со старым модулем из кэша -->
+  <script type="importmap">
+  { "imports": {
+    "./fmt.js": "./fmt.js?v=20261224k",
+    "./botfeed.js": "./botfeed.js?v=20261224k",
+    "./live.js": "./live.js?v=20261224k",
+    "./today.js": "./today.js?v=20261224k",
+    "./radar.js": "./radar.js?v=20261224k",
+    "./botsplit.js": "./botsplit.js?v=20261224k",
+    "./calendar.js": "./calendar.js?v=20261224k",
+    "./charts.js": "./charts.js?v=20261224k",
+    "./stale.js": "./stale.js?v=20261224k"
+  } }
+  </script>
   <script>
     /* Тема ДО первой отрисовки — и вечернее правило.
 
@@ -47,55 +63,61 @@
   </script>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="brand-icon">📡</span>
-    <div>
-      <h1>Инсайдерский радар</h1>
-      <div class="sub">SEC EDGAR Form 4 · NYSE + Nasdaq · покупки инсайдеров на открытом рынке</div>
-    </div>
-  </div>
-  <div class="badges" id="meta-badges" aria-live="polite"></div>
-  <button id="theme-toggle" class="icon-btn" title="Переключить тему">◐</button>
+<div class="fx" aria-hidden="true"><i class="floor"></i><i class="glow"></i><i class="scan"></i></div>
+<header class="topbar w">
+  <a class="brand" href="#morning"><span class="glyph" aria-hidden="true"><i></i></span><span class="word">РАДАР</span><span class="cap">инсайдеры<br>SEC FORM 4</span></a>
+  <nav class="tabs" role="tablist">
+    <a href="#morning" data-tab="morning" role="tab">Бот</a>
+    <a href="#feed" data-tab="feed" role="tab">Лента</a>
+    <a href="#ticker" data-tab="ticker" role="tab">Тикер</a>
+    <a href="#stats" data-tab="stats" role="tab">Статистика</a>
+  </nav>
+  <div class="meta"><span id="asof" aria-live="polite"></span><span class="clock" id="clock"></span>
+    <button id="theme-toggle" class="toggle" type="button" aria-label="Сменить тему" title="Сменить тему"><i></i></button></div>
 </header>
 
-<nav class="tabs" role="tablist">
-  <a href="#morning" data-tab="morning" role="tab">Утренний список</a>
-  <a href="#feed" data-tab="feed" role="tab">Лента</a>
-  <a href="#ticker" data-tab="ticker" role="tab">Тикер</a>
-  <a href="#stats" data-tab="stats" role="tab">Статистика</a>
-</nav>
+<div id="login" class="login" hidden>
+  <form class="gate panel" id="gate"><span class="glyph" aria-hidden="true"><i></i></span><h1>Инсайдерский радар</h1><p>Пароль открывает результат бота</p>
+    <label class="vh" for="pass">Пароль</label><input id="pass" type="password" autocomplete="current-password" placeholder="Пароль">
+    <button class="btn main" type="submit">Открыть</button><p class="err" id="gate-err" role="alert"></p>
+    <button class="link" id="gate-skip" type="button">Открыть без результата бота</button></form>
+</div>
 
 <main>
-  <!-- УТРЕННИЙ СПИСОК: покупки по подачам дня, вход на открытии D+1, выход на закрытии -->
-  <section id="tab-morning" class="tab-panel">
-    <!-- Здоровье сигнала, живой счётчик и плашка всплеска. Все числа приходят из morning.json и stats.json —
-         страница не хранит ни одной цифры о результатах. -->
-    <div class="health" id="m-health"></div>
-    <div class="strip" id="m-counter"></div>
-    <!-- Бот: что дал каждый контур. Числа считает бот ib840 (в них нет сумм счёта), приходят в списке из воркера. -->
-    <div class="strip" id="m-bot" hidden></div>
-    <div class="surge" id="m-surge"></div>
-    <div class="filters">
-      <div class="chip-group" id="m-level" title="Основной список: оборот от $10 млн и скор от 2. «Все» — ещё и бумаги со скором 0–1">
-        <button class="chip active" data-view="main">Основной список</button>
-        <button class="chip" data-view="all">Все от $10 млн</button>
-      </div>
-      <select id="m-day" title="Дата подачи форм"></select>
-      <span class="muted" id="m-note"></span>
+  <!-- БОТ: всё рисует web/today.js -->
+  <section id="tab-morning" class="tab-panel w">
+    <div class="tape" id="tape"></div>
+    <div class="grid">
+      <section class="panel s15" id="p-money" aria-label="Результат бота">
+        <div class="p-top"><b>01</b><span>Результат бота</span><div class="seg" id="unit" role="group" aria-label="Единица"><button type="button" data-u="usd">$</button><button type="button" data-u="pct">%</button></div></div>
+        <p class="huge" id="m-num">—</p><p class="desc" id="m-sub"></p><div id="chart"></div>
+      </section>
+      <section class="panel s9" id="p-now" aria-labelledby="now-t">
+        <div class="p-top"><b>02</b><span>Сейчас</span><span class="stat" id="now-st"></span></div>
+        <div class="now"><div id="scope"></div><p class="cap2" id="scope-cap"></p><div class="copy"><h2 id="now-t"></h2><p class="desc" id="now-s"></p></div></div>
+        <div id="now-p"></div>
+      </section>
+      <section class="panel s24 flat" id="p-day" aria-labelledby="day-t">
+        <div class="head"><div><div class="p-top"><b>03</b><span>Торги дня</span></div><h2 id="day-t"></h2><p class="sub" id="day-k"></p></div>
+          <div class="pick"><button id="day-prev" type="button" aria-label="Предыдущий день">←</button><select id="day-pick" aria-label="День торгов"></select><button id="day-next" type="button" aria-label="Следующий день">→</button></div></div>
+        <div class="scroll"><table id="day-table" class="tbl"></table></div>
+        <div class="tape sum" id="day-sum" hidden></div>
+        <details class="more" id="day-rest" hidden><summary>Вне списка <span></span></summary><div class="scroll"><table id="rest-table" class="tbl"></table></div></details>
+        <p class="status" id="day-status" aria-live="polite"></p>
+      </section>
+      <section class="panel s8"><div class="p-top"><b>04</b><span>По дням</span></div><div id="cal"></div></section>
+      <section class="panel s8"><div class="p-top"><b>05</b><span>Запас до остановки</span></div><p class="big2" id="stop-n"></p><p class="desc">средний перевес сделки к IWM</p><div id="stop"></div><div id="stop-p"></div></section>
+      <section class="panel s8"><div class="p-top"><b>06</b><span>Из чего сложился</span></div><p class="big2" id="parts-n"></p><p class="desc">после комиссий</p><div id="parts"></div></section>
+      <section class="panel s14" id="p-signal" aria-labelledby="sig-t"><div class="p-top"><b>07</b><span>Работает ли сигнал</span></div><h2 id="sig-t"></h2><p class="desc" id="sig-s"></p><div id="sig-line"></div><div class="scroll"><table class="tbl" id="sig-table"></table></div><div class="tape sum" id="sig-kv"></div></section>
+      <section class="panel s10" id="p-best"><div class="p-top"><b>08</b><span>Лучшие и худшие сделки</span></div><div id="best"></div><p class="desc">Без хеджа. Нажмите на строку, чтобы открыть день.</p></section>
     </div>
-    <div class="table-wrap"><table id="m-table" class="morning"></table></div>
-    <details class="rest" id="m-rest-box" hidden>
-      <summary id="m-rest-sum"></summary>
-      <div class="table-wrap"><table id="m-rest" class="morning"></table></div>
-    </details>
-    <p class="hint" id="m-foot"></p>
+    <details class="panel log-card" id="log-card"><summary><b>09</b> Все сделки бота <span id="log-n"></span></summary><div class="scroll"><table id="log" class="tbl"></table></div></details>
   </section>
 
   <!-- ЛЕНТА -->
-  <section id="tab-feed" class="tab-panel">
+  <section id="tab-feed" class="tab-panel w">
     <p class="hint">Все покупки инсайдеров за 200 дней, включая отсеянные фильтрами — с указанием
-      причины отсева. Окно наблюдения, а не список к покупке: к покупке — <a href="#morning">Утренний список</a>.
+      причины отсева. Окно наблюдения, а не список к покупке: к покупке — <a href="#morning">список дня</a>.
       Колонка «У макс.» и фильтр справа — прежний набор «у максимума, 3 мес.» (альфы не дал).</p>
     <div class="filters">
       <input type="search" id="f-search" placeholder="Тикер, компания, инсайдер…" autocomplete="off">
@@ -134,7 +156,7 @@
   </section>
 
   <!-- ТИКЕР -->
-  <section id="tab-ticker" class="tab-panel">
+  <section id="tab-ticker" class="tab-panel w">
     <div class="filters">
       <input type="search" id="t-search" list="ticker-list" placeholder="Введите тикер (например AVTR)…" autocomplete="off">
       <datalist id="ticker-list"></datalist>
@@ -173,23 +195,23 @@
   </section>
 
   <!-- СТАТИСТИКА -->
-  <section id="tab-stats" class="tab-panel">
+  <section id="tab-stats" class="tab-panel w">
     <p class="hint" id="stats-note"></p>
 
     <h3>Итоги ревизии и независимой проверки, 04.11.2026</h3>
     <!-- Статичный блок: числа проверки, а не пересчёт сборки. Подробности — в отчёте и docs/ЧТО-РАБОТАЕТ.md -->
     <div class="table-wrap"><table class="mini rev">
       <tr><th>Проверка</th><th class="num">Результат</th><th>Вывод</th></tr>
-      <tr><td>«У максимума, 3 мес.» вслепую, 2006–2015</td><td class="num">+1.3%/год к S&amp;P (t=0.56)</td><td>не работает</td></tr>
-      <tr><td>То же вживую, 05.08–03.11.2026</td><td class="num neg">−8.7% против S&amp;P −1.6%</td><td>не работает</td></tr>
-      <tr><td>Долгое удержание</td><td class="num">к «купил и держи» +0.8%/год (t=1.0)</td><td>не доказано; индекс не обгоняет</td></tr>
-      <tr><td>Открытие → закрытие D+1, оборот от $10 млн, скор от 2 (2016–26)</td><td class="num pos">+0.34% брутто, +0.23% после издержек на сделку; Шарп 1.21</td><td>работает: ~750 сделок в год</td></tr>
-      <tr><td>То же вживую, 15.08–02.11.2026</td><td class="num pos">+0.46% к IWM (t=2.3, 191 сделка)</td><td>подтверждается</td></tr>
-      <tr><td>Прежний вариант: оборот от $30 млн, все покупки</td><td class="num">вживую +0.47% к IWM, но +0.26% к S&amp;P</td><td>слабее: IWM внутри дня отстаёт от S&amp;P</td></tr>
+      <tr><td>«У максимума, 3 мес.» вслепую, 2006–2015</td><td class="num">+1,3%/год к S&amp;P (t=0,56)</td><td>не работает</td></tr>
+      <tr><td>То же вживую, 05.08–03.11.2026</td><td class="num neg">−8,7% против S&amp;P −1,6%</td><td>не работает</td></tr>
+      <tr><td>Долгое удержание</td><td class="num">к «купил и держи» +0,8%/год (t=1,0)</td><td>не доказано; индекс не обгоняет</td></tr>
+      <tr><td>Открытие → закрытие D+1, оборот от $10 млн, скор от 2 (2016–26)</td><td class="num pos">+0,34% брутто, +0,23% после издержек на сделку; Шарп 1,21</td><td>работает: ~750 сделок в год</td></tr>
+      <tr><td>То же вживую, 15.08–02.11.2026</td><td class="num pos">+0,46% к IWM (t=2,3, 191 сделка)</td><td>подтверждается</td></tr>
+      <tr><td>Прежний вариант: оборот от $30 млн, все покупки</td><td class="num">вживую +0,47% к IWM, но +0,26% к S&amp;P</td><td>слабее: IWM внутри дня отстаёт от S&amp;P</td></tr>
     </table></div>
     <p class="hint">Сигнал покупки инсайдера отыгрывается за полтора дня вокруг подачи; торгуема только часть после неё — и только заявками
-      на аукционы (LOO до 9:28 с лимитом +10%, MOC до 15:50 по Нью-Йорку): сразу после открытия цена продавца выше цены аукциона на 0.3–0.5%,
-      и покупка по рынку съедает перевес дня. Перевес держится при издержках до 0.3–0.4% на круг.
+      на аукционы (LOO до 9:28 с лимитом +10%, MOC до 15:50 по Нью-Йорку): сразу после открытия цена продавца выше цены аукциона на 0,3–0,5%,
+      и покупка по рынку съедает перевес дня. Перевес держится при издержках до 0,3–0,4% на круг.
       <a href="https://claude.ai/artifact/QVsYibte7mEXx9CsexV3iC" target="_blank" rel="noopener">Отчёт ревизии</a> ·
       <a href="https://github.com/ML371KL/temp-zero-inode-840/blob/main/docs/%D0%A7%D0%A2%D0%9E-%D0%A0%D0%90%D0%91%D0%9E%D0%A2%D0%90%D0%95%D0%A2.md" target="_blank" rel="noopener">что работает и что нет</a></p>
 
@@ -228,13 +250,13 @@
         <li><b>Что покупать.</b> Бумаги основного списка за вчерашнюю дату подачи: заявка на аукцион открытия (LOO до 9:28 по Нью-Йорку, лимит +10% к закрытию дня подачи),
           продажа заявкой на аукцион закрытия (MOC до 15:50) того же дня. Сумма на каждую бумагу одинаковая.</li>
         <li><b>Только аукционы.</b> Перевес дня достаётся тому, кто купил на аукционе открытия. По ценам сделок за первые 5 минут набирается около пятой части
-          перевеса, за полчаса — около 60%, к 13:00 — весь; но покупатель после открытия платит цену продавца, а она в 9:31 выше цены аукциона на 0.3–0.5%.
-          Такая покупка до закрытия даёт ноль или минус (−0.04% в 2016–2024, −0.10% в 2025–2026) — стратегия живёт только по цене аукциона.</li>
-        <li><b>Здоровье сигнала</b> — один показатель над счётчиком: сглаженный за полгода перевес дня D+1 против исторических +0.37%. Статус меняется редко
+          перевеса, за полчаса — около 60%, к 13:00 — весь; но покупатель после открытия платит цену продавца, а она в 9:31 выше цены аукциона на 0,3–0,5%.
+          Такая покупка до закрытия даёт ноль или минус (−0,04% в 2016–2024, −0,10% в 2025–2026) — стратегия живёт только по цене аукциона.</li>
+        <li><b>Сигнал</b> на главной вкладке — один показатель: сглаженный за полгода перевес дня D+1 против исторических +0,37%. Статус меняется редко
           и по заранее заданным порогам; при смене приходит отдельное сообщение в Telegram. Методика — в руководстве (раздел «Здоровье сигнала»).</li>
         <li><b>Скор.</b> Четыре условия по одному баллу: самая крупная покупка дня от $100 тыс.; от $1 млн; среди покупателей офицер (в том числе директор-офицер); просадка глубже 30%.
           Основной список — от двух баллов. Покупки на $10–100 тыс. без других признаков в 2016–26 дают около нуля — они свёрнуты ниже.</li>
-        <li><b>Издержки.</b> Счётчик считает 0.10% на круг при обороте от $30 млн и 0.15% при $10–30 млн; перевес держится до 0.3–0.4%.
+        <li><b>Издержки.</b> В строках списка считается 0,10% на круг при обороте от $30 млн и 0,15% при $10–30 млн; перевес держится до 0,3–0,4%.
           Оборот $30–100 млн — самый слабый уровень, поэтому порог $10 млн.</li>
         <li><b>Не удерживать.</b> На третьей-пятой сессии эффекта уже нет, ночь D+1→D+2 даёт минус; трёхмесячный набор «у максимума» не работает.</li>
         <li><b>Всплеск покупок</b> — справка: правило «возврат в рынок» для панели 837 проверка не подтвердила (просадка хуже, Шарп не растёт), перевеса панель не обещает.</li>
@@ -246,12 +268,9 @@
   </section>
 </main>
 
-<footer class="muted">
-  Данные: SEC EDGAR (квартальные датасеты Forms 3/4/5 + daily-index) · Цены: Yahoo Finance (скорректированные) ·
-  <a href="https://github.com/ML371KL/temp-zero-inode-840/blob/main/docs/%D0%A7%D0%A2%D0%9E-%D0%A0%D0%90%D0%91%D0%9E%D0%A2%D0%90%D0%95%D0%A2.md">что работает и что нет</a> ·
-  <a href="https://github.com/ML371KL/temp-zero-inode-840/blob/main/README.md">методология</a> · Не инвестиционная рекомендация
-</footer>
+<footer class="w"><span>Данные SEC EDGAR, цены Yahoo Finance, результат из книги бота</span>
+  <a href="https://github.com/ML371KL/temp-zero-inode-840/blob/main/docs/%D0%A7%D0%A2%D0%9E-%D0%A0%D0%90%D0%91%D0%9E%D0%A2%D0%90%D0%95%D0%A2.md" target="_blank" rel="noopener">Как это считается</a><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span></footer>
 
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=20261224k"></script>
 </body>
 </html>

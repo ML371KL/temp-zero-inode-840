@@ -1,0 +1,29 @@
+# Отправка готового feed.json в воркер страницы. Видит только этот файл и свой токен; к данным бота доступа нет.
+[Unit]
+Description=Панель 840 · отправка результата бота на страницу
+# без предела запусков: предел (start-limit-hit) роняет и panel840-push.path, и после пяти минут без сети сводка не уходила бы до
+# ручного перезапуска. Паузы растут от 40 с до 15 мин.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+LoadCredential=auth:/etc/panel840/auth
+# токен — из файла (-H @…), а не в командной строке
+ExecStart=/usr/bin/curl -sS --fail-with-body --max-time 20 -X PUT -H @%d/auth -H "Content-Type: application/json" --data-binary @/var/lib/panel840/feed.json https://radar840-panel.financehub.workers.dev/feed
+Restart=on-failure
+RestartSec=40
+RestartSteps=5
+RestartMaxDelaySec=15min
+TimeoutStartSec=30
+Nice=19
+MemoryMax=64M
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/ib840 -/etc/ib840
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

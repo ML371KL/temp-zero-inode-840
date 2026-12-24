@@ -1,0 +1,9 @@
+[Unit]
+Description=Панель 840 · новый результат бота → страница
+
+[Path]
+PathChanged=/var/lib/panel840/feed.json
+Unit=panel840-push.service
+
+[Install]
+WantedBy=paths.target
