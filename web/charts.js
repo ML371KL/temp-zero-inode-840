@@ -1,13 +1,12 @@
 // График цены с отметками сделок инсайдеров. Canvas 2D, без зависимостей.
 // Один ряд (цена закрытия) + маркеры: ▲ покупка, ▼ продажа (форма + цвет — двойное кодирование).
 
+// Имена инсайдеров приходят из форм EDGAR — чужой текст в разметке подсказки, поэтому везде esc()
+import { esc, fmtInt, fmtPrice } from './fmt.js';
+
 function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
-
-// Имена инсайдеров приходят из подаваемых в EDGAR форм — это неподконтрольный нам текст,
-// который попадает в разметку тултипа. Экранируем на месте вставки.
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 export class PriceChart {
   constructor(canvas) {
@@ -67,7 +66,7 @@ export class PriceChart {
 
     // Сетка и оси — рецессивные
     ctx.strokeStyle = cssVar('--grid'); ctx.lineWidth = 1;
-    ctx.fillStyle = cssVar('--ink-3'); ctx.font = '11px system-ui, sans-serif';
+    ctx.fillStyle = cssVar('--ink-3'); ctx.font = '12px Onest, system-ui, sans-serif';
     const ticks = niceTicks(yMin, yMax, 5);
     for (const v of ticks) {
       const y = Y(v);
@@ -195,39 +194,4 @@ function timeTicks(x0, x1, spanDays) {
       }
   }
   return out;
-}
-
-// Агрегатный рыночный индикатор: две панели с ОБЩЕЙ осью времени вместо двух шкал
-// на одной оси (столбики нормированной активности сверху, индекс SPY снизу).
-export function fmtPrice(v) {
-  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  return '$' + (v >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 0 }) : v.toFixed(2));
-}
-export function fmtInt(v) { return v === null || v === undefined ? '—' : Math.round(v).toLocaleString('en-US'); }
-// Круглые суммы печатаются без хвоста нулей: «$3 млн» вместо «$3.00 млн». Порог набора
-// и оборот бумаги стоят рядом в одном предложении, и лишние нули там читаются как точность,
-// которой нет.
-// Разделитель — точка: цены и проценты на панели уже с точкой, смешивать нельзя
-const trim = n => String(Number(n.toFixed(2)));
-export function fmtMoney(v) {
-  if (v === null || v === undefined) return '—';
-  const a = Math.abs(v);
-  if (a >= 1e9) return '$' + trim(v / 1e9) + ' млрд';
-  if (a >= 1e6) return '$' + trim(v / 1e6) + ' млн';
-  if (a >= 1e3) return '$' + (v / 1e3).toFixed(0) + ' тыс.';
-  return '$' + Math.round(v);
-}
-// Короткая дата для таблиц: «3 авг» вместо «2026-08-03». Год добавляется, только если он
-// не текущий — иначе колонка растёт на четыре знака ради очевидного.
-const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
-export function fmtDate(iso) {
-  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '—';
-  const [y, m, d] = iso.split('-');
-  const cur = String(new Date().getUTCFullYear());
-  return `${Number(d)} ${MONTHS_SHORT[Number(m) - 1]}${y === cur ? '' : ' ' + y}`;
-}
-export function fmtPct(v, digits = 1) {
-  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  const s = (v * 100).toFixed(digits);
-  return (v > 0 ? '+' : '') + s + '%';
 }
