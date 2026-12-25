@@ -6,7 +6,7 @@
 //  · цены «сейчас» — воркер панели; у бумаг бота вход — цена его исполнения, у остальных — подтверждённое открытие.
 import { esc, trunc, cls, word, plural, monthRu, fmtNum, fmtSgn, fmtPct, fmtShare, fmtPrice, fmtMoney, fmtUsd, fmtDate, fmtDateLong, fmtDow, fmtDowAcc, nice } from './fmt.js';
 import { cleanFeed, cleanFpi, cleanShadow, totals, botDay } from './botfeed.js';
-import { surgeState, EPISODES } from './surge.js';
+import { surgeState, EPISODES, DEEP, after } from './surge.js';
 import { nyNow, nyMoment, session, takeAnswer, restoreDay, liveRow, pxNow, iwmChange, feedLate, ySym, closeMin, OPEN_MIN } from './live.js';
 import { pickBotSplit } from './botsplit.js';
 import { layout, labelBox } from './radar.js';
@@ -29,7 +29,7 @@ const SKIPPED = {
 };
 
 const S = {
-  morning: null, stats: null, meta: null, feed: null, feedAt: 0, feedOld: false, split: null,
+  morning: null, stats: null, market: null, meta: null, feed: null, feedAt: 0, feedOld: false, split: null,
   mem: null, priceAt: 0, priceErr: null, listAt: 0, day: null, busy: {}, timer: null, locked: false,
 };
 const now = () => Date.now();
@@ -197,7 +197,7 @@ const liveToday = ms => { const T = activeDay(ms); if (!T || S.feed?.days.some(d
 function renderTape() {
   const t = S.feed ? totals(S.feed) : null, chk = S.split?.check, live = liveToday(now()), last = S.feed?.days.at(-1), el = $('#tape');
   const cell = (a, v, s = '', c = '') => `<div class="q"><span>${a}</span><strong class="${c}">${v}</strong><small>${s}</small></div>`;
-  const sg = S.stats?.breadth ? surgeState(S.stats.breadth) : null, surge = sg && sg.kind !== 'none' ? `<a class="q hot" href="#p-surge" data-surge><span>Покупки инсайдеров</span><strong>всплеск</strong><small>${monthRu(sg.m)}</small></a>` : '';
+  const sg = S.stats?.breadth ? surgeState(S.stats.breadth) : null, surge = sg && sg.kind !== 'none' ? `<a class="q hot" href="#p-surge" data-surge><span>Покупки инсайдеров</span><strong>${sg.weak ? 'слабый всплеск' : 'всплеск'}</strong><small>${monthRu(sg.m)}</small></a>` : '';
   if (!t) { el.innerHTML = chk?.n ? cell('Сделок бота', fmtNum(chk.n), `с ${fmtDate(chk.since)}`) + cell('К IWM на сделку', fmtPct(chk.net, 2), 'после издержек', cls(chk.net * 100, 2)) + surge : surge; el.hidden = !el.innerHTML; return; }
   el.hidden = false;
   el.innerHTML = (live ? cell('Сегодня', cash(live.r), `${plural(live.rows.length, 'бумага', 'бумаги', 'бумаг')}`, cashCls(live.r)) : cell('Последний день', cash(last.r), fmtDate(last.d), cashCls(last.r)))
@@ -500,17 +500,20 @@ function renderSurge() {
   const el = $('#p-surge'), b = S.stats?.breadth, s = b ? surgeState(b) : null;
   if (!s) { el.hidden = true; return; } el.hidden = false;
   const on = s.kind !== 'none', cur = s.kind === 'forming' ? s : s.cur, M = x => monthRu(x), up = t => t[0].toUpperCase() + t.slice(1);
-  $('#sg-st').textContent = { on: 'Всплеск', forming: 'Порог пройден', after: 'Год после всплеска', none: 'Обычный уровень' }[s.kind]; $('#sg-st').classList.toggle('hot', on);
-  $('#sg-t').textContent = { on: `Инсайдеры скупают акции: всплеск, ${M(s.m)}`, forming: `Инсайдеры скупают акции: ${M(s.m)} уже выше порога`, after: `Всплеск был: ${M(s.m)}`, none: 'Всплеска покупок нет' }[s.kind];
-  const lvl = `За три месяца ${fmtNum(s.b3)} компаний с покупками инсайдеров${s.need ? ` при пороге ${fmtNum(s.need)}` : ''}.`;
-  $('#sg-s').textContent = { on: `${lvl} После таких месяцев S&P 500 за год рос сильнее обычного.`,
-    forming: `${lvl} Месяц ещё идёт, но число может только расти, поэтому всплеск почти наверняка подтвердится в начале месяца.`,
-    after: `Ещё ${plural(s.left, 'месяц', 'месяца', 'месяцев')} из двенадцати, за которые мерили рынок после всплеска.`, none: `${lvl} Обычно всплеск бывает раз в несколько лет, на падении рынка.` }[s.kind] + (cur && s.kind === 'on' ? ` ${up(M(cur.m))} пока: ${fmtNum(cur.z, 2)}.` : '');
+  const w = s.weak ? 'слабый ' : '';
+  $('#sg-st').textContent = { on: s.weak ? 'Слабый всплеск' : 'Всплеск', forming: s.weak ? 'Слабый всплеск' : 'Порог пройден', after: 'Год после всплеска', none: 'Обычный уровень' }[s.kind]; $('#sg-st').classList.toggle('hot', on);
+  $('#sg-t').textContent = { on: `Есть ${w}всплеск: ${M(s.m)}`, forming: `Есть ${w}всплеск: ${M(s.m)}, месяц ещё идёт`, after: `Всплеск был: ${M(s.m)}`, none: 'Всплеска покупок нет' }[s.kind];
+  const lvl = `За три месяца ${plural(s.b3, 'компания', 'компании', 'компаний')} с покупками инсайдеров${s.need ? ` при пороге ${fmtNum(s.need)}` : ''}.`, soft = on && s.weak ? ` Порог взят на фоне тихих лет: к пяти годам показатель всего ${fmtSgn(s.z5, 1)}.` : '';
+  $('#sg-s').textContent = { on: lvl + soft, forming: `${lvl} До конца месяца число может только расти.${soft}`, after: `Ещё ${plural(s.left, 'месяц', 'месяца', 'месяцев')} из двенадцати, за которые мерили рынок после всплеска.`,
+    none: `${lvl} Всплеск бывает раз в несколько лет.` }[s.kind] + (cur && s.kind === 'on' ? ` ${up(M(cur.m))} пока: ${fmtNum(cur.z, 2)}.` : '');
   $('#sg-z').innerHTML = fmtSgn(s.z, 2); $('#sg-z').className = 'huge sg-n' + (on ? ' hot' : '');
   $('#sg-chart').innerHTML = surgeBars(b, Math.max(260, wide($('#sg-chart'))));
-  const p = v => `<td class="num ${cls(v * 100, 0)}">${fmtPct(v, 0)}</td>`;
-  $('#sg-table').innerHTML = '<tr class="hd"><th>Всплеск</th><th class="num c-x">S&amp;P ниже максимума</th><th class="num c-x">Через 3 мес.</th><th class="num">Через 12 мес.</th><th class="num">Худшее за год</th></tr>'
-    + EPISODES.map(e => `<tr><td>${e.at}</td><td class="num c-x">${fmtPct(e.dd, 0)}</td>${p(e.m3).replace('num', 'num c-x')}${p(e.m12)}${p(e.low)}</tr>`).join('');
+  const d = S.market?.dd, here = Number.isFinite(d) ? d <= DEEP : null, card = (deep, name) => { const a = after(deep); return `<div class="pt${here === deep ? ' here' : ''}"><div><b>${name}</b><strong class="${cls(a.mean * 100, 0)}">${fmtPct(a.mean, 0)}</strong></div><small>за год в среднем, в плюсе ${a.up} из ${a.n}${here === deep ? `. Сейчас так: S&P 500 на ${fmtShare(-d)} ниже максимума` : ''}</small></div>`; };
+  $('#sg-parts').innerHTML = card(true, 'Рынок уже упал на 10% и больше') + card(false, 'Рынок упал меньше');
+  const p = (v, c = '') => `<td class="num ${c} ${v === null ? '' : cls(v * 100, 0)}">${v === null ? '—' : fmtPct(v, 0)}</td>`;
+  $('#sg-n').textContent = `${EPISODES.length} с 1982 года`;
+  $('#sg-table').innerHTML = '<tr class="hd"><th>Всплеск</th><th class="num">Рынок до него</th><th class="num c-x">Через 3 мес.</th><th class="num">Через год</th><th class="num">Худшее за год</th></tr>'
+    + [...EPISODES].reverse().map(e => `<tr><td>${e.at}</td><td class="num">${fmtPct(e.dd, 0)}</td>${p(e.m3, 'c-x')}${p(e.m12)}${p(e.low)}</tr>`).join('');
 }
 function surgeBars(b, w) {
   const h = b.history.filter(x => Number.isFinite(x.z)), n = h.length, H = 176, R = 74, lo = Math.min(-1.5, ...h.map(x => x.z)), hi = Math.max(b.thr + 0.6, ...h.map(x => x.z + 0.3)), y = z => +(8 + (1 - (z - lo) / (hi - lo)) * (H - 36)).toFixed(1), st = (w - R) / n;
@@ -554,6 +557,7 @@ async function tick(force = false) {
 export async function openToday(meta) {
   S.meta = meta;
   render();
+  if (!S.market) getJson(PANEL + '/market').then(x => { S.market = x; render(); }).catch(() => { /* без уровня рынка блок всплеска покажет оба случая */ });
   if (!S.stats) getJson('data/stats.json').then(x => { S.stats = x; render(); }).catch(() => { /* строка о всплеске появится позже */ });
   await tick(true);
   if (!S.timer) S.timer = setInterval(tick, 5000);

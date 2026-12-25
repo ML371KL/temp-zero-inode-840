@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as F from '../web/fmt.js';
 import * as B from '../web/botfeed.js';
-import { surgeState } from '../web/surge.js';
+import { surgeState, after, EPISODES } from '../web/surge.js';
 import { breadth } from './lib/morning.mjs';
 import * as L from '../web/live.js';
 import * as Q from '../worker-panel/quotes.js';
@@ -131,6 +131,13 @@ export async function pageTests(ok, okAsync) {
     assert.equal(surgeState(run(200, false, 16)).kind, 'none', 'через год окно закрывается'); assert.equal(surgeState(null), null); assert.equal(surgeState({ z: 1, history: [] }), null);
     // need — наименьшее число, при котором сборка говорит «всплеск»
     const base = forming.b3 - 200, at = n => run(n - base, false).surge; assert.equal(at(forming.need), true); assert.equal(at(forming.need - 1), false);
+  });
+  ok('всплеск: сила к пяти годам, случаи по глубине падения, уровень рынка', () => {
+    const H = (last, old) => ({ asOf: '2026-12', z: 2.3, surge: true, thr: 2, history: Array.from({ length: 60 }, (_, i) => ({ m: `${2022 + Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`, b: 1, b3: i === 59 ? last : (i < 24 ? old : 700) + (i * i * 7) % 23, z: 0 })) });
+    assert.equal(surgeState(H(900, 1000)).weak, true, 'прежде бывало и больше'); assert.equal(surgeState(H(1500, 700)).weak, false);
+    assert.deepEqual([after(true).n, after(true).up, after(false).n, after(false).up], [7, 7, 5, 4]); near(after(true).mean, 0.3533, 1e-3); near(after(false).mean, 0.0978, 1e-3); assert.equal(EPISODES.length, 12);
+    const Y = (c, p) => ({ chart: { result: [{ meta: { regularMarketPrice: p, regularMarketTime: 5 }, indicators: { quote: [{ close: c }] } }] } }), C = Array(249).fill(100);
+    near(Q.drawdown(Y([...C, 200, null], 190)).dd, -0.05); assert.equal(Q.drawdown(Y([...C, 200], 210)).dd, 0); assert.equal(Q.drawdown(Y([200], 190)), null); assert.equal(Q.drawdown(null), null);
   });
   ok('живые цены: подтверждённое открытие не теряется и не меняется, цена не откатывается назад', () => {
     const D = '2026-12-24';
