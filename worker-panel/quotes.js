@@ -67,8 +67,15 @@ export function needOpens(quotes, opens, day) {
 // Сессия ответа — самая поздняя дата среди цен: бумага без сделок сегодня остаётся со вчерашней датой и открытия не получает
 export const sessionDay = quotes => Object.values(quotes).map(q => nyParts(q.t).day).sort().at(-1) ?? null;
 
+// Насколько S&P 500 ниже максимума закрытий за год: дневной график (range=1y) → { p, dd, t } или null. Нужен блоку «Всплеск покупок»
+export function drawdown(body) {
+  const r = body?.chart?.result?.[0], m = r?.meta, p = pos(m?.regularMarketPrice), c = (r?.indicators?.quote?.[0]?.close ?? []).filter(v => pos(v) !== null);
+  if (p === null || c.length < 200) return null;
+  return { p, dd: Math.round((p / Math.max(p, ...c) - 1) * 1e4) / 1e4, t: pos(m.regularMarketTime) };
+}
+
 // Сводка бота, которую принимает хранилище: известная версия, живой этап, дни по порядку, без лишних полей верхнего уровня
-const FEED_KEYS = new Set(['v', 'built', 'stage', 'cap', 'stopped', 'bstop', 'hold', 'left', 'days', 'today', 'fpi']);
+const FEED_KEYS = new Set(['v', 'built', 'stage', 'cap', 'stopped', 'bstop', 'hold', 'left', 'days', 'today', 'fpi', 'shadow']);
 export function checkFeed(text) {
   let f;
   try { f = JSON.parse(text); } catch { return { ok: false, why: 'не JSON' }; }

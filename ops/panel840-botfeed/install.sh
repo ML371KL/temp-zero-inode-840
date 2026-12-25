@@ -10,6 +10,7 @@ if [ "${1:-}" = off ]; then
   echo "выключено; страница покажет «сводка бота не обновляется»"; exit 0
 fi
 python3 -I test_botfeed.py
+python3 -I test_shadow.py
 /opt/ib840/venv/bin/python -I -B test_fpi.py
 if [ ! -s /etc/panel840/auth ]; then
   IFS= read -r head || true
@@ -20,7 +21,7 @@ if [ ! -s /etc/panel840/auth ]; then
   (umask 077; printf '%s\n' "$head" > /etc/panel840/auth)
 fi
 install -d -m 0755 /usr/local/lib/panel840
-install -m 0644 botfeed.py fpi.py /usr/local/lib/panel840/
+install -m 0644 botfeed.py fpi.py shadow.py /usr/local/lib/panel840/
 install -m 0644 panel840-botfeed.service panel840-botfeed.timer panel840-push.service panel840-push.path panel840-fpi.service panel840-fpi.timer /etc/systemd/system/
 systemd-analyze verify /etc/systemd/system/panel840-botfeed.service /etc/systemd/system/panel840-botfeed.timer /etc/systemd/system/panel840-push.service /etc/systemd/system/panel840-push.path /etc/systemd/system/panel840-fpi.service /etc/systemd/system/panel840-fpi.timer
 systemctl daemon-reload

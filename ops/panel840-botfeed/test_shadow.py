@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Проверки свода теней: python3 -I test_shadow.py"""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shadow  # noqa: E402
+
+
+def ds(shares, res, names=("K8",), px=(10.0, 11.0), limit=11.0, **kw):
+    line = {"t": "AAA", "shares": shares, "limit": limit}
+    return {"plan": {"lines": [line] if shares else []}, "prints": {"AAA": {"open": [px[0], 5], "close": [px[1], 5]}, "IWM": {"open": [100.0, 1], "close": [101.0, 1]}},
+            "shadow": {"plans": [{"variant": n, "K": 8, "f": 0.125, "lines": [line]} for n in names]},
+            "result": {"shadow": [{"variant": n, "trades": 1, "pnl": res, "missing": []} for n in names]}, **kw}
+
+
+class T(unittest.TestCase):
+    def test_base_is_plan_by_prints(self):
+        self.assertEqual(shadow.plan_usd(ds(100, 0), [{"t": "AAA", "shares": 100, "limit": 11.0}]), 90.0)      # +100 на акции, −10 на хедже
+        self.assertEqual(shadow.plan_usd(ds(100, 0), [{"t": "AAA", "shares": 100, "limit": 9.0}]), 0.0)         # открылась выше лимита
+        self.assertIsNone(shadow.plan_usd(ds(100, 0), [{"t": "ZZZ", "shares": 1, "limit": 9.0}]))
+        d = ds(100, 0)
+        d["prints"].pop("AAA")
+        d["official"] = {"AAA": {"open": 10.0, "close": 11.0}}
+        self.assertEqual(shadow.plan_usd(d, d["plan"]["lines"]), 90.0)
+
+    def test_same_days_and_current_variants_only(self):
+        b = shadow.block({"1": ds(100, 50.0, ("K8", "old")), "2": ds(100, 70.0, ("K8",)), "3": ds(100, 10.0, ("K8", "new"))})["rows"]
+        self.assertEqual([(r["k"], r["n"], r["usd"], r["base"], r["from"]) for r in b], [("K8", 3, 130.0, 270.0, "1"), ("new", 1, 10.0, 90.0, "3")])
+
+    def test_empty_and_missing_days(self):
+        e = ds(0, 0)
+        e["shadow"]["plans"][0]["lines"] = []
+        e["result"] = {}
+        m = ds(100, 5.0)
+        m["result"]["shadow"][0]["missing"] = ["AAA"]
+        self.assertEqual([(r["n"], r["usd"]) for r in shadow.block({"1": ds(100, 50.0), "2": e, "3": m})["rows"]], [(2, 50.0)])
+        self.assertIsNone(shadow.block({}))
+        self.assertIsNone(shadow.block({"1": {"plan": {}}}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,7 +6,7 @@
 //    пять минут — отдельно в каждом узле Cloudflare, поэтому один браузер показывал «к IWM», а другой нет;
 //  · отказ графика по одной бумаге не отменяет остальные и не ставит на паузу цены;
 //  · состояние торгов не участвует: запасной путь его не знает, и из-за этого пропадали все живые столбцы сразу.
-import { parseSymbols, fromQuote, fromChart, needOpens, sessionDay, nyParts, checkFeed, opensKeys } from './quotes.js';
+import { parseSymbols, fromQuote, fromChart, needOpens, sessionDay, nyParts, checkFeed, opensKeys, drawdown } from './quotes.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 const MAX_SYMBOLS = 50;          // больше v7 молча обрезает
@@ -118,6 +118,17 @@ async function handleLive(url, origin, ctx) {
   return json(body, 200, origin, { 'X-Cache': 'miss' });
 }
 
+// Уровень рынка для блока «Всплеск покупок»: раз в час на узел
+async function handleMarket(origin, ctx) {
+  const cache = caches.default, hit = await get(cache, 'market');
+  if (hit) return json(hit, 200, origin, { 'X-Cache': 'hit' });
+  const r = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=1y', { headers: { 'User-Agent': UA, 'Accept': 'application/json' } }).catch(() => null);
+  const x = r?.ok ? drawdown(await r.json().catch(() => null)) : null;
+  if (!x) return json({ error: 'источник молчит' }, 502, origin);
+  ctx.waitUntil(put(cache, 'market', x, 3600));
+  return json(x, 200, origin);
+}
+
 function sameToken(a, b) {
   const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
   let d = x.length ^ y.length;
@@ -156,6 +167,7 @@ export default {
     if (url.pathname === '/feed') return handleFeed(request, env, origin);
     if (request.method !== 'GET') return json({ error: 'method' }, 405, origin);
     if (url.pathname === '/live') return handleLive(url, origin, ctx);
+    if (url.pathname === '/market') return handleMarket(origin, ctx);
     if (url.pathname === '/health') return json({ ok: true }, 200, origin);
     return json({ error: 'not found' }, 404, origin);
   },
