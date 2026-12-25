@@ -30,6 +30,12 @@ export function cleanFpi(raw) {
   return raw;
 }
 
+// Теневые варианты бота (ops/panel840-botfeed/shadow.py): доллары, у каждого варианта — план бота за те же дни
+export function cleanShadow(raw) {
+  const ok = Array.isArray(raw?.rows) && raw.rows.length && raw.rows.every(r => typeof r?.k === 'string' && DAY.test(r.from ?? '') && DAY.test(r.upTo ?? '') && ['K', 'f', 'n', 'tr', 'usd', 'base', 'lo', 'hi'].every(k => num(r[k])));
+  return ok ? raw.rows : null;
+}
+
 const mean = a => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
 const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 

@@ -168,6 +168,16 @@ def build(state: Path, now: datetime) -> dict:
             "left": left, "days": hist, "today": today_block(ny_day, cur, base) if cur else None}
 
 
+def shadow_block(state: Path, book: dict) -> dict | None:
+    """Теневые варианты бота (shadow.py) по живым дням книги. Беда с ними на деньги бота не влияет."""
+    try:
+        from shadow import block
+        return block({d: read(state / "days" / f"{d}.json") for d in book})
+    except Exception as e:  # noqa: BLE001
+        print(f"тени: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
 def fpi_block(path: Path) -> dict | None:
     """Свод «если бы бот брал иностранные» (fpi.py). Любая беда с ним — сводка бота уходит без него."""
     try:
@@ -206,6 +216,9 @@ def main() -> int:
     fpi = fpi_block(OUT.parent / "fpi.json")
     if fpi:
         data["fpi"] = fpi
+    sh = shadow_block(STATE, [d["d"] for d in data["days"]])
+    if sh:
+        data["shadow"] = sh
     if "--print" in sys.argv:
         print(json.dumps(data, ensure_ascii=False))
         return 0

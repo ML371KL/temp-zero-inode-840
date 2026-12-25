@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as F from '../web/fmt.js';
 import * as B from '../web/botfeed.js';
+import { surgeState } from '../web/surge.js';
+import { breadth } from './lib/morning.mjs';
 import * as L from '../web/live.js';
 import * as Q from '../worker-panel/quotes.js';
 import * as R from '../web/radar.js';
@@ -113,6 +115,22 @@ export async function pageTests(ok, okAsync) {
     assert.ok(B.cleanFpi(X())); for (const m of [x => { x.usd = 51; }, x => { x.lo = null; }, x => { x.rows[0].in = [['A']]; }, x => { delete x.miss; }]) { const x = X(); m(x); assert.equal(B.cleanFpi(x), null); }
     assert.equal(B.cleanFpi(undefined), null); assert.ok(B.cleanFeed({ ...FEED(), fpi: 'мусор' }));
     assert.ok(Q.checkFeed(JSON.stringify({ ...FEED(), fpi: X() })).ok, 'воркер пропускает поле fpi');
+  });
+  ok('теневые варианты: негодный свод не показывается, воркер поле пропускает', () => {
+    const X = () => ({ rows: [{ k: 'K8_f1/8', K: 8, f: 0.125, from: '2026-11-16', upTo: '2026-12-24', n: 28, tr: 151, usd: 271.6, base: 6469.33, lo: -11858, hi: -1175 }] });
+    assert.equal(B.cleanShadow(X()).length, 1); assert.equal(B.cleanShadow({ rows: [] }), null); assert.equal(B.cleanShadow(null), null); const y = X(); y.rows[0].lo = null; assert.equal(B.cleanShadow(y), null);
+    assert.ok(Q.checkFeed(JSON.stringify({ ...FEED(), shadow: X() })).ok);
+  });
+  ok('всплеск покупок: обычно, порог прошёл неполный месяц, полный месяц, год после; порог страницы — тот же, что у сборки', () => {
+    // 48 месяцев от 2022-01: b ходит 90…110, последний месяц подставляется
+    const run = (last, partial, tail = 0) => { const c = new Map(); let y = 2022, m = 1; for (let i = 0; i < 48 + tail; i++) { c.set(`${y}-${String(m).padStart(2, '0')}`, i === 47 ? last : 90 + (i * i * 7) % 23); if (++m > 12) { m = 1; y++; } } const ks = [...c.keys()]; return breadth(c, { partialFrom: partial ? ks.at(-1) : null }); };
+    const none = surgeState(run(100, false)); assert.equal(none.kind, 'none');
+    const forming = surgeState(run(200, true)); assert.equal(forming.kind, 'forming'); assert.equal(forming.m, '2025-12'); assert.ok(forming.z >= 2);
+    const on = surgeState(run(200, false)); assert.equal(on.kind, 'on'); assert.equal(on.m, '2025-12');
+    const after = surgeState(run(200, false, 6)); assert.equal(after.kind, 'after'); assert.ok(after.left > 0 && after.left < 12);
+    assert.equal(surgeState(run(200, false, 16)).kind, 'none', 'через год окно закрывается'); assert.equal(surgeState(null), null); assert.equal(surgeState({ z: 1, history: [] }), null);
+    // need — наименьшее число, при котором сборка говорит «всплеск»
+    const base = forming.b3 - 200, at = n => run(n - base, false).surge; assert.equal(at(forming.need), true); assert.equal(at(forming.need - 1), false);
   });
   ok('живые цены: подтверждённое открытие не теряется и не меняется, цена не откатывается назад', () => {
     const D = '2026-12-24';

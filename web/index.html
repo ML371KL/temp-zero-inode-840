@@ -8,19 +8,20 @@
 <title>Инсайдерский радар</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'&gt;&lt;rect width='32' height='32' fill='%23031014'/&gt;&lt;g fill='none' stroke='%2367b8ff'&gt;&lt;circle cx='16' cy='16' r='12' stroke-opacity='.5'/&gt;&lt;circle cx='16' cy='16' r='6' stroke-opacity='.7'/&gt;&lt;path d='M16 16 24 7' stroke-width='2.4'/&gt;&lt;/g&gt;&lt;circle cx='21' cy='20' r='2.4' fill='%2371f6ff'/&gt;&lt;/svg&gt;">
 <link rel="preload" href="geist-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=20261225a">
+<link rel="stylesheet" href="style.css?v=20261226a">
   <!-- Один выпуск — одна метка у всех файлов: браузер не смешает новую страницу со старым модулем из кэша -->
   <script type="importmap">
   { "imports": {
-    "./fmt.js": "./fmt.js?v=20261225a",
-    "./botfeed.js": "./botfeed.js?v=20261225a",
-    "./live.js": "./live.js?v=20261225a",
-    "./today.js": "./today.js?v=20261225a",
-    "./radar.js": "./radar.js?v=20261225a",
-    "./botsplit.js": "./botsplit.js?v=20261225a",
-    "./calendar.js": "./calendar.js?v=20261225a",
-    "./charts.js": "./charts.js?v=20261225a",
-    "./stale.js": "./stale.js?v=20261225a"
+    "./fmt.js": "./fmt.js?v=20261226a",
+    "./botfeed.js": "./botfeed.js?v=20261226a",
+    "./live.js": "./live.js?v=20261226a",
+    "./today.js": "./today.js?v=20261226a",
+    "./radar.js": "./radar.js?v=20261226a",
+    "./surge.js": "./surge.js?v=20261226a",
+    "./botsplit.js": "./botsplit.js?v=20261226a",
+    "./calendar.js": "./calendar.js?v=20261226a",
+    "./charts.js": "./charts.js?v=20261226a",
+    "./stale.js": "./stale.js?v=20261226a"
   } }
   </script>
   <script>
@@ -105,17 +106,24 @@
         <details class="more" id="day-rest" hidden><summary>Вне списка <span></span></summary><div class="scroll"><table id="rest-table" class="tbl"></table></div></details>
         <p class="status" id="day-status" aria-live="polite"></p>
       </section>
-      <section class="panel s8"><div class="p-top"><b>04</b><span>По дням</span></div><div id="cal"></div></section>
-      <section class="panel s8"><div class="p-top"><b>05</b><span>Запас до остановки</span></div><p class="big2" id="stop-n"></p><p class="desc">средний перевес сделки к IWM</p><div id="stop"></div><div id="stop-p"></div></section>
-      <section class="panel s8"><div class="p-top"><b>06</b><span>Из чего сложился</span></div><p class="big2" id="parts-n"></p><p class="desc">после комиссий</p><div id="parts"></div></section>
-      <section class="panel s14" id="p-signal" aria-labelledby="sig-t"><div class="p-top"><b>07</b><span>Работает ли сигнал</span></div><h2 id="sig-t"></h2><p class="desc" id="sig-s"></p><div id="sig-line"></div><div class="scroll"><table class="tbl" id="sig-table"></table></div><div class="tape sum" id="sig-kv"></div></section>
-      <section class="panel s10" id="p-best"><div class="p-top"><b>08</b><span>Лучшие и худшие сделки</span></div><div id="best"></div><p class="desc">Без хеджа. Нажмите на строку, чтобы открыть день.</p></section>
-      <section class="panel s24" id="p-fpi" aria-labelledby="fpi-t" hidden><div class="p-top"><b>09</b><span>Если бы бот брал иностранные</span></div>
+      <section class="panel s24" id="p-surge" aria-labelledby="sg-t" hidden><div class="p-top"><b>04</b><span>Всплеск покупок инсайдеров</span><span class="stat" id="sg-st"></span></div>
+        <div class="fpi"><div><h2 id="sg-t"></h2><p class="desc" id="sg-s"></p><div class="sg-row"><p id="sg-z"></p><p class="desc">стандартных отклонений от обычного числа покупающих компаний. Всплеск — от&nbsp;+2</p></div><div id="sg-chart"></div></div>
+          <div><p class="sg-h">После прошлых всплесков S&amp;P&nbsp;500 за год рос в среднем на <b class="pos">28%</b>, в обычное время — на 14%</p><div class="scroll"><table class="tbl" id="sg-table"></table></div></div></div>
+        <p class="status">Это фон для рынка, а не сигнал к сделке: с 2006 года всплесков было всего четыре, все на падении рынка, а в 2008-м после него S&amp;P упал ещё на четверть. Доходность с дивидендами, от конца первого месяца всплеска. На сделки бота всплеск не влияет.</p></section>
+      <section class="panel s8"><div class="p-top"><b>05</b><span>По дням</span></div><div id="cal"></div></section>
+      <section class="panel s8"><div class="p-top"><b>06</b><span>Запас до остановки</span></div><p class="big2" id="stop-n"></p><p class="desc">средний перевес сделки к IWM</p><div id="stop"></div><div id="stop-p"></div></section>
+      <section class="panel s8"><div class="p-top"><b>07</b><span>Из чего сложился</span></div><p class="big2" id="parts-n"></p><p class="desc">после комиссий</p><div id="parts"></div></section>
+      <section class="panel s14" id="p-signal" aria-labelledby="sig-t"><div class="p-top"><b>08</b><span>Работает ли сигнал</span></div><h2 id="sig-t"></h2><p class="desc" id="sig-s"></p><div id="sig-line"></div><div class="scroll"><table class="tbl" id="sig-table"></table></div><div class="tape sum" id="sig-kv"></div></section>
+      <section class="panel s10" id="p-best"><div class="p-top"><b>09</b><span>Лучшие и худшие сделки</span></div><div id="best"></div><p class="desc">Без хеджа. Нажмите на строку, чтобы открыть день.</p></section>
+      <section class="panel s24" id="p-fpi" aria-labelledby="fpi-t" hidden><div class="p-top"><b>10</b><span>Если бы бот брал иностранные</span></div>
         <div class="fpi"><div><p class="big2" id="fpi-t"></p><p class="desc" id="fpi-s"></p></div><div id="fpi-parts"></div></div>
         <details class="more"><summary>По дням <span id="fpi-n"></span></summary><div class="scroll"><table class="tbl" id="fpi-table"></table></div></details>
         <p class="status" id="fpi-note"></p></section>
+      <section class="panel s24" id="p-shadow" aria-labelledby="sh-t" hidden><div class="p-top"><b>11</b><span>Теневые варианты</span></div><h2 id="sh-t"></h2><p class="desc" id="sh-s"></p>
+        <div class="scroll"><table class="tbl" id="sh-table"></table></div>
+        <p class="status">Все считаются одинаково: по аукционам, с хеджем, до комиссий. «План бота» — за те же дни. До 11 декабря капитал был $15 тыс., дальше $100 тыс. Бледная полоса: разница может быть случайной.</p></section>
     </div>
-    <details class="panel log-card" id="log-card"><summary><b>10</b> Все сделки бота <span id="log-n"></span></summary><div class="scroll"><table id="log" class="tbl"></table></div></details>
+    <details class="panel log-card" id="log-card"><summary><b>12</b> Все сделки бота <span id="log-n"></span></summary><div class="scroll"><table id="log" class="tbl"></table></div></details>
   </section>
 
   <!-- ЛЕНТА -->
@@ -263,7 +271,7 @@
         <li><b>Издержки.</b> В строках списка считается 0,10% на круг при обороте от $30 млн и 0,15% при $10–30 млн; перевес держится до 0,3–0,4%.
           Оборот $30–100 млн — самый слабый уровень, поэтому порог $10 млн.</li>
         <li><b>Не удерживать.</b> На третьей-пятой сессии эффекта уже нет, ночь D+1→D+2 даёт минус; трёхмесячный набор «у максимума» не работает.</li>
-        <li><b>Всплеск покупок</b> — справка: правило «возврат в рынок» для панели 837 проверка не подтвердила (просадка хуже, Шарп не растёт), перевеса панель не обещает.</li>
+        <li><b>Всплеск покупок</b> — число компаний, где покупают инсайдеры, за три месяца выше среднего за 36 прошлых на два стандартных отклонения. После всплесков S&amp;P 500 за год рос вдвое сильнее обычного, но эпизодов с 2006 года четыре; правило «вернуться в рынок» для панели 837 проверка не подтвердила (просадка хуже, Шарп не растёт).</li>
         <li><b>Не инвестиционная рекомендация.</b> Историческая статистика не обещает будущей доходности.</li>
       </ul>
       <p>Методика, проверки и отброшенные идеи — в
@@ -275,6 +283,6 @@
 <footer class="w"><span>Данные SEC EDGAR, цены Yahoo Finance, результат из книги бота</span>
   <a href="https://github.com/ML371KL/temp-zero-inode-840/blob/main/docs/%D0%A7%D0%A2%D0%9E-%D0%A0%D0%90%D0%91%D0%9E%D0%A2%D0%90%D0%95%D0%A2.md" target="_blank" rel="noopener">Как это считается</a><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span></footer>
 
-<script type="module" src="app.js?v=20261225a"></script>
+<script type="module" src="app.js?v=20261226a"></script>
 </body>
 </html>

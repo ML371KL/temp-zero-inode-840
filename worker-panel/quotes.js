@@ -68,7 +68,7 @@ export function needOpens(quotes, opens, day) {
 export const sessionDay = quotes => Object.values(quotes).map(q => nyParts(q.t).day).sort().at(-1) ?? null;
 
 // Сводка бота, которую принимает хранилище: известная версия, живой этап, дни по порядку, без лишних полей верхнего уровня
-const FEED_KEYS = new Set(['v', 'built', 'stage', 'cap', 'stopped', 'bstop', 'hold', 'left', 'days', 'today', 'fpi']);
+const FEED_KEYS = new Set(['v', 'built', 'stage', 'cap', 'stopped', 'bstop', 'hold', 'left', 'days', 'today', 'fpi', 'shadow']);
 export function checkFeed(text) {
   let f;
   try { f = JSON.parse(text); } catch { return { ok: false, why: 'не JSON' }; }
