@@ -7,16 +7,15 @@ cd "$(dirname "$0")/../../worker-panel"
 FEED=https://radar840-panel.financehub.workers.dev/feed
 WAIT="${PANEL840_WAIT:-5}"
 
+# Ввод виден нарочно: вслепую в пароль дважды попало не то (25.12.2026 — 42 символа вместо шести)
 while :; do
-  read -r -s -p "Пароль страницы (символы не видны): " pass; echo
-  read -r -s -p "Ещё раз: " again; echo
-  if [ -z "$pass" ]; then echo "Пусто, введите ещё раз."
-  elif [ "$pass" != "$again" ]; then echo "Не совпало, введите ещё раз."
-  # стрелки и вставка дают невидимые символы, а пробелы по краям страница отрезает: такой пароль потом не подошёл бы
-  elif printf '%s' "$pass" | LC_ALL=C grep -q '[[:cntrl:]]\|^ \| $'; then echo "Есть лишний пробел или служебный символ, введите ещё раз."
-  else break; fi
+  read -r -p "Пароль страницы: " pass
+  if [ -z "$pass" ]; then echo "Пусто, введите ещё раз."; continue; fi
+  if printf '%s' "$pass" | LC_ALL=C grep -q '[[:cntrl:]]'; then echo "Есть служебный символ, введите ещё раз."; continue; fi
+  read -r -p "Записать «${pass}», символов: ${#pass}? Enter — да, любая буква и Enter — ввести заново: " no
+  [ -n "$no" ] || break
 done
-echo "Принято, символов: ${#pass}. Записываю…"
+echo "Записываю…"
 printf '%s' "$pass" | npx --yes wrangler@4.92.0 secret put PAGE_PASSWORD
 
 if [ "${1:-}" = --token ]; then
