@@ -35,8 +35,9 @@ export function surgeState(b) {
   const hit = x => !x.p && num(x.z) && x.z >= thr;
   // всплеск начинается с первого месяца после перерыва: от него и мерили рынок. С перерывом в год обвал через 8 месяцев после слабого всплеска достался бы слабому
   const start = x => { let s = x; for (const y of h.slice(0, h.indexOf(x)).reverse()) if (hit(y) && diff(s.m, y.m) <= GAP) s = y; return s.m; };
-  // слабый — если ни один его месяц не взял порог к пяти годам: 01.2019 (1,8) не делает слабым всплеск 12.2018 (2,3)
-  const weak = (x, from) => h.filter(y => y === x || (hit(y) && y.m >= from && y.m < x.m)).every(y => { const v = long(h.indexOf(y)); return v !== null && v < thr; });
+  // слабый — если ни один его месяц не взял порог к пяти годам: 01.2019 (1,8) не делает слабым всплеск 12.2018 (2,3).
+  // У месяца годичной давности пяти лет истории уже нет — он не в счёт, иначе слабый всплеск сам становился бы сильным
+  const weak = (x, from) => long(h.indexOf(x)) !== null && h.filter(y => y === x || (hit(y) && y.m >= from && y.m < x.m)).every(y => { const v = long(h.indexOf(y)); return v === null || v < thr; });
   const pack = (kind, x, s = x) => { const i = h.indexOf(x), from = start(s); return { kind, m: s.m, start: from, at: x.m, z: x.z, b3: x.b3, need: need(i), z5: long(i), weak: x === s && weak(x, from), thr, cur: cur && x !== cur ? cur : null }; };
   if (b.surge && full >= 0) return pack('on', h[full]);
   if (cur && cur.z >= thr && cur.b3 >= (need(h.length - 1) ?? 0)) return pack('forming', cur);

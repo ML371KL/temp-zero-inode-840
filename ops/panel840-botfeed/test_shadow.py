@@ -57,6 +57,10 @@ class T(unittest.TestCase):
         new = shadow.block({"1": d(fresh, fresh), "2": d(q, {**fresh, "quality": True}), "3": d({**q, "strong": {"on": False}}, {**fresh, "quality": False})})["rows"][0]
         self.assertEqual((new["from"], new["n"], new["st"]), ("2", 2, 1))                      # у плана места для сильных — счёт заново; день без правила его не рвёт
 
+    def test_day_without_plan_keeps_the_count(self):
+        lost = {**ds(100, 50.0), "plan": None}
+        self.assertEqual([(r["from"], r["n"]) for r in shadow.block({"1": ds(100, 50.0), "2": lost, "3": ds(100, 50.0)})["rows"]], [("1", 2)])
+
     def test_plan_is_brought_to_shadow_capital(self):
         x = ds(100, 90.0)
         x["plan"]["capital"], x["shadow"]["plans"][0]["capital"] = 96000.0, 100000.0

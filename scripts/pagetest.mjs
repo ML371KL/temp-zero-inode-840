@@ -135,6 +135,9 @@ export async function pageTests(ok, okAsync) {
   ok('всплеск: сила к пяти годам, случаи по глубине падения, уровень рынка', () => {
     const H = (last, old) => ({ asOf: '2026-12', z: 2.3, surge: true, thr: 2, history: Array.from({ length: 60 }, (_, i) => ({ m: `${2022 + Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`, b: 1, b3: i === 59 ? last : (i < 24 ? old : 700) + (i * i * 7) % 23, z: 0 })) });
     assert.equal(surgeState(H(900, 1000)).weak, true, 'прежде бывало и больше'); assert.equal(surgeState(H(1500, 700)).weak, false);
+    // сила — по всем месяцам всплеска: сильный первый месяц не даёт слабому второму переименовать всплеск; месяц без пяти лет истории не в счёт
+    const Z = (hot, b3) => { const x = H(b3, 1000); x.history.forEach((y, i) => { if (hot[i]) { y.b3 = hot[i]; y.z = 2.1; } }); return surgeState(x); };
+    assert.equal(Z({ 58: 1600 }, 900).weak, false); assert.equal(Z({ 58: 900 }, 900).weak, true); assert.equal(Z({ 47: 900, 53: 900 }, 900).weak, true);
     assert.deepEqual([after(true).n, after(true).up, after(false).n, after(false).up], [7, 7, 5, 3]); near(after(true).mean, 0.3533, 1e-3); near(after(false).mean, 0.0954, 1e-3); assert.equal(EPISODES.length, 12);
     const Y = (c, p) => ({ chart: { result: [{ meta: { regularMarketPrice: p, regularMarketTime: 5 }, indicators: { quote: [{ close: c }] } }] } }), C = Array(249).fill(100);
     near(Q.drawdown(Y([...C, 200, null], 190)).dd, -0.05); near(Q.drawdown(Y([1000, ...C, ...C, 200], 190)).dd, -0.05, 1e-9); assert.equal(Q.drawdown(Y([...C, 200], 210)).dd, 0); assert.equal(Q.drawdown(Y([200], 190)), null); assert.equal(Q.drawdown(null), null);

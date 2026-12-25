@@ -63,6 +63,8 @@ def block(files: dict) -> dict | None:
             continue
         res = {r["variant"]: r for r in (ds.get("result") or {}).get("shadow") or []}
         plan = ds.get("plan") or {}
+        if not plan:                                           # тени записаны, а план нет (сбой посреди расчёта): сравнивать не с чем, и счёт это не рвёт
+            continue
         base = plan_usd(ds, plan.get("lines") or [])
         last, strong = plans, "strong" in (plan.get("order") or {})
         cap = plan.get("capital")
