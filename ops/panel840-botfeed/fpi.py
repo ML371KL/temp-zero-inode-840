@@ -84,6 +84,10 @@ def day_plans(day: str, ds: dict, rows: list, filing: str, rule: dict, part: dic
             events.append(mo.Candidate(t=r["t"], score=int(r["score"]), mx=float(r.get("mx") or r.get("val") or 0), dv=float(r["dv"]), px=float(r["px"]), filing_day=filing,
                                        prev=999 if p is None and day < FIRST_YEAR else p, lag=r.get("lag"), prev_known=True))
     q_on = bool(q.get("on"))
+    st, extra = o.get("strong") or {}, {}
+    if st.get("on"):                                           # места и потолок для сильных: без них иностранная сильная бумага встала бы не на своё место
+        from ib840.config import Strong
+        extra["strong"] = Strong(on=True, slots=st["slots"], from_q=st["from"], cap=st["cap"])
 
     def build(cs, capital, K, f):
         cs = mo.ordered(cs, o.get("order") or "main", o.get("repeat_days", 14), o.get("repeat_from", 1), q_on)
@@ -91,7 +95,7 @@ def day_plans(day: str, ds: dict, rows: list, filing: str, rule: dict, part: dic
                         expected_of=lambda t, dv: ((lines[t]["expected_open_usd"], "") if t in lines else (part["auction_share_default"] * dv, "")),
                         nyse_family=part["nyse_family"], nasdaq=part["nasdaq"], max_order_usd=rule["max_order_usd"], min_order_usd=rule["min_order_usd"],
                         loo_limit_pct=rule["loo_limit_pct"], allowed_exchanges=set(rule["allowed_exchanges"]), score_min=int(rule["score_min"]),
-                        mult_of=(lambda c: mo.quality_mult(c, q["mult"])) if q_on else None)
+                        mult_of=(lambda c: mo.quality_mult(c, q["mult"])) if q_on else None, **extra)
 
     same = build(cands, real["capital"], real["K"], real["f"])
     if [(x.t, x.shares) for x in same.lines] != [(x["t"], x["shares"]) for x in real["lines"]]:

@@ -6,7 +6,7 @@
 //  · цены «сейчас» — воркер панели; у бумаг бота вход — цена его исполнения, у остальных — подтверждённое открытие.
 import { esc, trunc, cls, word, plural, monthRu, fmtNum, fmtSgn, fmtPct, fmtShare, fmtPrice, fmtMoney, fmtUsd, fmtDate, fmtDateLong, fmtDow, fmtDowAcc, nice } from './fmt.js';
 import { cleanFeed, cleanFpi, cleanShadow, totals, botDay } from './botfeed.js';
-import { surgeState, EPISODES, DEEP, after } from './surge.js';
+import { surgeState, EPISODES, DEEP, USUAL, after } from './surge.js';
 import { nyNow, nyMoment, session, takeAnswer, restoreDay, liveRow, pxNow, iwmChange, feedLate, ySym, closeMin, OPEN_MIN } from './live.js';
 import { pickBotSplit } from './botsplit.js';
 import { layout, labelBox } from './radar.js';
@@ -17,7 +17,7 @@ const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 const PANEL = LOCAL ? 'http://localhost:8787' : 'https://radar840-panel.financehub.workers.dev';   // цены и результат бота
 const QUOTES = 'https://radar840-quotes.financehub.workers.dev';                                   // список дня; запас для цен
 export const GUIDE = 'https://github.com/ML371KL/temp-zero-inode-840/blob/main/docs/%D0%A7%D0%A2%D0%9E-%D0%A0%D0%90%D0%91%D0%9E%D0%A2%D0%90%D0%95%D0%A2.md';
-const PRICE_MS = 20000, PRICE_IDLE_MS = 300000, FEED_MS = 60000, FEED_IDLE_MS = 600000, LIST_MS = 300000;
+const PRICE_MS = 20000, PRICE_IDLE_MS = 300000, FEED_MS = 60000, FEED_IDLE_MS = 600000, LIST_MS = 300000, MARKET_MS = 3600000;
 const ROLE = { F: 'финдиректор', C: 'гендиректор', O: 'офицер', D: 'директор', T: 'владелец 10%', X: 'прочее' };
 const WHY_NOT = {
   k: 'бот берёт до трёх бумаг в день', exch: 'биржа листинга не подходит', small: 'заявка вышла бы меньше минимума', px: 'закрытие не сошлось с брокером',
@@ -29,7 +29,7 @@ const SKIPPED = {
 };
 
 const S = {
-  morning: null, stats: null, market: null, meta: null, feed: null, feedAt: 0, feedOld: false, split: null,
+  morning: null, stats: null, statsAt: 0, market: null, marketAt: 0, meta: null, feed: null, feedAt: 0, feedOld: false, split: null,
   mem: null, priceAt: 0, priceErr: null, listAt: 0, day: null, busy: {}, timer: null, locked: false,
 };
 const now = () => Date.now();
@@ -197,7 +197,7 @@ const liveToday = ms => { const T = activeDay(ms); if (!T || S.feed?.days.some(d
 function renderTape() {
   const t = S.feed ? totals(S.feed) : null, chk = S.split?.check, live = liveToday(now()), last = S.feed?.days.at(-1), el = $('#tape');
   const cell = (a, v, s = '', c = '') => `<div class="q"><span>${a}</span><strong class="${c}">${v}</strong><small>${s}</small></div>`;
-  const sg = S.stats?.breadth ? surgeState(S.stats.breadth) : null, surge = sg && sg.kind !== 'none' ? `<a class="q hot" href="#p-surge" data-surge><span>Покупки инсайдеров</span><strong>${sg.weak ? 'слабый всплеск' : 'всплеск'}</strong><small>${monthRu(sg.m)}</small></a>` : '';
+  const sg = S.stats?.breadth ? surgeState(S.stats.breadth) : null, surge = sg && sg.kind !== 'none' ? `<a class="q hot" href="#p-surge" data-surge><span>Покупки инсайдеров</span><strong>${sg.kind === 'after' ? 'был всплеск' : sg.weak ? 'слабый всплеск' : 'всплеск'}</strong><small>${monthRu(sg.m)}</small></a>` : '';
   if (!t) { el.innerHTML = chk?.n ? cell('Сделок бота', fmtNum(chk.n), `с ${fmtDate(chk.since)}`) + cell('К IWM на сделку', fmtPct(chk.net, 2), 'после издержек', cls(chk.net * 100, 2)) + surge : surge; el.hidden = !el.innerHTML; return; }
   el.hidden = false;
   el.innerHTML = (live ? cell('Сегодня', cash(live.r), `${plural(live.rows.length, 'бумага', 'бумаги', 'бумаг')}`, cashCls(live.r)) : cell('Последний день', cash(last.r), fmtDate(last.d), cashCls(last.r)))
@@ -480,18 +480,20 @@ function renderBest() {
 // ---------- 11: теневые варианты ----------
 const SHADOW = {
   'K8_f1/8': ['До 8 бумаг в день', 'по восьмой части капитала на каждую'], 'K3_f0.5': ['До половины капитала на бумагу', 'бумаг по-прежнему до трёх'], score3: ['Только скор от 3', 'бумаги со скором 2 пропускаются'],
-  old_order: ['Прежняя очередь', 'повторные покупки не уступают место новым'], no_quality: ['Без правила качества', 'размер заявки от качества не зависит'],
+  old_order: ['Прежняя очередь', 'повторы не уступают место новым, качество не учитывается'], no_quality: ['Без правила качества', 'качество не меняет ни размер, ни очередь'],
 };
+// Вывод и разброс — от 20 дней и 10 расхождений с планом: в первые дни разброс обманчиво узкий, в самый первый он — одна точка
+const shEnough = r => r.n >= 20 && r.nz >= 10;
 function renderShadow() {
   const el = $('#p-shadow'), rows = S.feed ? cleanShadow(S.feed.shadow) : null;
   if (!rows) { el.hidden = true; return; } el.hidden = false;
-  const c = v => cash(v / S.feed.cap), k = v => cashCls(v / S.feed.cap), big = Math.max(1, ...rows.map(r => Math.abs(r.usd - r.base))), sure = r => r.lo > 0 || r.hi < 0;
-  const good = rows.filter(r => r.lo > 0), bad = rows.filter(r => r.hi < 0), nm = r => SHADOW[r.k]?.[0] ?? r.k;
-  $('#sh-t').textContent = good.length ? `Лучше плана бота: ${good.map(nm).join(', ')}` : 'Ни один вариант не обгоняет бота надёжно';
-  $('#sh-s').textContent = 'Те же сигналы, другие правила. Бот считает их каждый день, но не торгует.' + (bad.length ? ` Заметно хуже плана: ${bad.map(nm).join(', ')}.` : '');
-  $('#sh-table').innerHTML = '<tr class="hd"><th>Вариант</th><th class="num c-x">Дней</th><th class="num c-x">Принёс бы</th><th class="num c-x">План бота</th><th class="num">Разница</th><th class="c-x"></th><th class="num">Разброс 95%</th></tr>' + rows.map(r => {
+  const c = v => cash(v / S.feed.cap), k = v => cashCls(v / S.feed.cap), any = rows.some(shEnough), big = Math.max(1, ...rows.map(r => Math.abs(r.usd - r.base))), sure = r => shEnough(r) && (r.lo > 0 || r.hi < 0);
+  const good = rows.filter(r => sure(r) && r.lo > 0), bad = rows.filter(r => sure(r) && r.hi < 0), nm = r => SHADOW[r.k]?.[0] ?? r.k;
+  $('#sh-t').textContent = good.length ? `Лучше плана бота: ${good.map(nm).join(', ')}` : any ? 'Ни один вариант не обгоняет бота надёжно' : 'Данных для вывода пока мало';
+  $('#sh-s').textContent = 'Те же сигналы, другие правила. Бот считает их каждый день, но не торгует.' + (bad.length ? ` Заметно хуже плана: ${bad.map(nm).join(', ')}.` : '') + (rows.some(r => r.st) ? ' У плана бота есть добавочные места и больше денег для сильных сделок, у вариантов — нет: часть разницы от этого.' : '');
+  $('#sh-table').innerHTML = '<tr class="hd"><th>Вариант</th><th class="num c-x">Дней</th><th class="num c-x">Принёс бы</th><th class="num c-x">План бота</th><th class="num">Разница</th><th class="c-x"></th><th class="num">Разброс 99%</th></tr>' + rows.map(r => {
     const d = r.usd - r.base, [a, s] = SHADOW[r.k] ?? [r.k, `до ${r.K} бумаг, до ${fmtShare(r.f)} капитала на каждую`];
-    return `<tr><td>${esc(a)}<small>${esc(s)}, с ${fmtDate(r.from)}</small></td><td class="num c-x">${r.n}</td><td class="num c-x ${k(r.usd)}">${c(r.usd)}</td><td class="num c-x ${k(r.base)}">${c(r.base)}</td><td class="num c-val ${k(d)}">${c(d)}</td><td class="c-x shb"><span class="pb mid"><i class="${d >= 0 ? 'up' : 'dn'}" style="${side(d, big)}${sure(r) ? '' : ';opacity:.45'}"></i></span></td><td class="num">${c(r.lo)}<small class="num">до ${c(r.hi)}</small></td></tr>`;
+    return `<tr><td>${esc(a)}<small>${esc(s)}, с ${fmtDate(r.from)}</small></td><td class="num c-x">${r.n}</td><td class="num c-x ${k(r.usd)}">${c(r.usd)}</td><td class="num c-x ${k(r.base)}">${c(r.base)}</td><td class="num c-val ${k(d)}">${c(d)}</td><td class="c-x shb"><span class="pb mid"><i class="${d >= 0 ? 'up' : 'dn'}" style="${side(d, big)}${sure(r) ? '' : ';opacity:.45'}"></i></span></td><td class="num">${shEnough(r) ? `${c(r.lo)}<small class="num">до ${c(r.hi)}</small>` : '—<small class="num">мало данных</small>'}</td></tr>`;
   }).join('');
 }
 
@@ -499,24 +501,28 @@ function renderShadow() {
 function renderSurge() {
   const el = $('#p-surge'), b = S.stats?.breadth, s = b ? surgeState(b) : null;
   if (!s) { el.hidden = true; return; } el.hidden = false;
-  const on = s.kind !== 'none', cur = s.kind === 'forming' ? s : s.cur, M = x => monthRu(x), up = t => t[0].toUpperCase() + t.slice(1);
+  const on = s.kind === 'on' || s.kind === 'forming', cur = s.cur, M = x => monthRu(x), up = t => t[0].toUpperCase() + t.slice(1), per = s.start === s.m ? M(s.m) : `${M(s.start)} – ${M(s.m)}`;
   const w = s.weak ? 'слабый ' : '';
-  $('#sg-st').textContent = { on: s.weak ? 'Слабый всплеск' : 'Всплеск', forming: s.weak ? 'Слабый всплеск' : 'Порог пройден', after: 'Год после всплеска', none: 'Обычный уровень' }[s.kind]; $('#sg-st').classList.toggle('hot', on);
-  $('#sg-t').textContent = { on: `Есть ${w}всплеск: ${M(s.m)}`, forming: `Есть ${w}всплеск: ${M(s.m)}, месяц ещё идёт`, after: `Всплеск был: ${M(s.m)}`, none: 'Всплеска покупок нет' }[s.kind];
-  const lvl = `За три месяца ${plural(s.b3, 'компания', 'компании', 'компаний')} с покупками инсайдеров${s.need ? ` при пороге ${fmtNum(s.need)}` : ''}.`, soft = on && s.weak ? ` Порог взят на фоне тихих лет: к пяти годам показатель всего ${fmtSgn(s.z5, 1)}.` : '';
-  $('#sg-s').textContent = { on: lvl + soft, forming: `${lvl} До конца месяца число может только расти.${soft}`, after: `Ещё ${plural(s.left, 'месяц', 'месяца', 'месяцев')} из двенадцати, за которые мерили рынок после всплеска.`,
-    none: `${lvl} Всплеск бывает раз в несколько лет.` }[s.kind] + (cur && s.kind === 'on' ? ` ${up(M(cur.m))} пока: ${fmtNum(cur.z, 2)}.` : '');
+  $('#sg-st').textContent = { on: s.weak ? 'Слабый всплеск' : 'Всплеск', forming: s.weak ? 'Слабый всплеск' : 'Порог пройден', after: 'Год после всплеска', none: 'Обычный уровень' }[s.kind]; $('#sg-st').classList.toggle('hot', s.kind !== 'none');
+  $('#sg-t').textContent = { on: `Есть ${w}всплеск: ${per}`, forming: `Есть ${w}всплеск: ${per}, месяц ещё идёт`, after: `Всплеск был: ${per}`, none: 'Всплеска покупок нет' }[s.kind];
+  const lvl = `За три месяца в сумме ${plural(s.b3, 'компания', 'компании', 'компаний')} с покупками инсайдеров${s.need ? ` при пороге ${fmtNum(s.need)}` : ''} (купили в двух месяцах — считается дважды).`, soft = on && s.weak ? ` Порог взят на фоне тихих лет: в сравнении с пятью годами, а не с тремя, показатель всего ${fmtSgn(s.z5, 1)} — меньше ${fmtNum(s.thr)}.` : '';
+  $('#sg-s').textContent = { on: lvl + soft, forming: `${lvl} До конца месяца число может только расти.${soft}`, after: `Сейчас всплеска нет. Рынок после прошлых всплесков мерили за год от первого месяца, ${s.left === 1 ? 'остался' : 'осталось'} ${plural(s.left, 'месяц', 'месяца', 'месяцев')}.`,
+    none: `${lvl} Всплеск бывает раз в несколько лет.` }[s.kind] + (cur && s.kind === 'on' ? ` ${up(M(cur.m))} ${cur.z >= s.thr ? 'тоже выше порога' : 'ещё идёт, его число неполное'}.` : '');
+  $('#sg-zm').textContent = s.kind === 'forming' ? '' : `, ${M(s.at)}`;
   $('#sg-z').innerHTML = fmtSgn(s.z, 2); $('#sg-z').className = 'huge sg-n' + (on ? ' hot' : '');
   $('#sg-chart').innerHTML = surgeBars(b, Math.max(260, wide($('#sg-chart'))));
-  const d = S.market?.dd, here = Number.isFinite(d) ? d <= DEEP : null, card = (deep, name) => { const a = after(deep); return `<div class="pt${here === deep ? ' here' : ''}"><div><b>${name}</b><strong class="${cls(a.mean * 100, 0)}">${fmtPct(a.mean, 0)}</strong></div><small>за год в среднем, в плюсе ${a.up} из ${a.n}${here === deep ? `. Сейчас так: S&P 500 на ${fmtShare(-d)} ниже максимума` : ''}</small></div>`; };
-  $('#sg-parts').innerHTML = card(true, 'Рынок уже упал на 10% и больше') + card(false, 'Рынок упал меньше');
+  // Случай определяет просадка на конец первого месяца всплеска (так мерили); пока он идёт — нынешняя. Без всплеска не отмечен ни один случай
+  const now1 = s.kind === 'forming' && s.start === s.m, d = s.kind === 'none' ? null : now1 ? S.market?.dd : S.market?.ends?.[s.start], here = Number.isFinite(d) ? d <= DEEP : null;
+  const pc = -d * 100, dg = d > DEEP ? [0, 1, 2].find(k => Number(pc.toFixed(k)) < -DEEP * 100) ?? 2 : 0, lvl500 = pc < 0.5 ? 'на максимуме' : `на ${fmtShare(-d, dg)} ниже максимума`;   // 9,6% не пишется как «10%» рядом с «меньше 10%»
+  const card = (deep, name) => { const a = after(deep); return `<div class="pt${here === deep ? ' here' : ''}"><div><b>${name}</b><strong class="${cls(a.mean * 100, 0)}">${fmtPct(a.mean, 0)}</strong></div><small>за год в среднем${a.mean < USUAL ? ', меньше обычного' : ''}, в плюсе ${a.up} из ${a.n}${here === deep ? (now1 ? `. Сейчас так: S&P 500 ${lvl500}` : `. В этот раз так: на конец первого месяца S&P 500 был ${lvl500}`) : ''}</small></div>`; };
+  $('#sg-parts').innerHTML = card(true, 'Рынок уже упал на 10% и больше') + card(false, 'Рынок упал меньше чем на 10%');
   const p = (v, c = '') => `<td class="num ${c} ${v === null ? '' : cls(v * 100, 0)}">${v === null ? '—' : fmtPct(v, 0)}</td>`;
   $('#sg-n').textContent = `${EPISODES.length} с 1982 года`;
   $('#sg-table').innerHTML = '<tr class="hd"><th>Всплеск</th><th class="num">Рынок до него</th><th class="num c-x">Через 3 мес.</th><th class="num">Через год</th><th class="num">Худшее за год</th></tr>'
     + [...EPISODES].reverse().map(e => `<tr><td>${e.at}</td><td class="num">${fmtPct(e.dd, 0)}</td>${p(e.m3, 'c-x')}${p(e.m12)}${p(e.low)}</tr>`).join('');
 }
 function surgeBars(b, w) {
-  const h = b.history.filter(x => Number.isFinite(x.z)), n = h.length, H = 176, R = 74, lo = Math.min(-1.5, ...h.map(x => x.z)), hi = Math.max(b.thr + 0.6, ...h.map(x => x.z + 0.3)), y = z => +(8 + (1 - (z - lo) / (hi - lo)) * (H - 36)).toFixed(1), st = (w - R) / n;
+  const h = b.history.filter(x => Number.isFinite(x.z) && !(x.p && x.z < b.thr)), n = h.length, H = 176, R = 74, lo = Math.min(-1.5, ...h.map(x => x.z)), hi = Math.max(b.thr + 0.6, ...h.map(x => x.z + 0.3)), y = z => +(8 + (1 - (z - lo) / (hi - lo)) * (H - 36)).toFixed(1), st = (w - R) / n;
   const line = (z, c, t) => `<line x1="0" x2="${w - R}" y1="${y(z)}" y2="${y(z)}" class="${c}"/><text x="${w - R + 10}" y="${y(z) + 4}" class="ax">${t}</text>`;
   const ticks = h.map((x, i) => (x.m.endsWith('-01') ? `<text x="${(i * st).toFixed(1)}" y="${H - 5}" class="ax">${x.m.slice(0, 4)}</text>` : '')).join('');
   return `<svg viewBox="0 0 ${w} ${H}" width="${w}" height="${H}" role="img" aria-label="Число покупающих компаний против обычного по месяцам, последний месяц ${fmtNum(h.at(-1).z, 2)}, порог ${b.thr}">${line(0, 'g0', 'обычно')}${line(b.thr, 'gw', 'всплеск')}
@@ -550,15 +556,19 @@ async function tick(force = false) {
   // список перечитывается и у давно открытой вкладки: раньше она до перезагрузки ждала цен за вчерашний день
   if (due(S.listAt, LIST_MS)) jobs.push(loadList().catch(e => { console.warn('[список]', e?.message ?? e); }));
   if (due(S.feedAt, T && nyNow(ms).min < closeMin(T) + 90 ? FEED_MS : FEED_IDLE_MS)) jobs.push(loadFeed());
+  // уровень рынка — раз в час и у давно открытой вкладки; без него блок всплеска покажет оба случая
+  if (due(S.marketAt, MARKET_MS)) { S.marketAt = ms; getJson(PANEL + '/market').then(x => { S.market = x; render(); }).catch(() => {}); }
+  if (ms - S.statsAt >= MARKET_MS) loadStats();
   if (jobs.length) { await Promise.all(jobs); render(); }
   if (T && due(Math.max(S.priceAt, S.priceTry ?? 0), open || nyNow(ms).min < closeMin(T) + 20 ? PRICE_MS : PRICE_IDLE_MS)) { S.priceTry = ms; await loadPrices(); }
   render();
 }
+// счёт всплеска меняется раз в сутки: без перечитывания открытая вкладка и в январе писала бы «декабрь, месяц ещё идёт»
+function loadStats() { S.statsAt = now(); getJson('data/stats.json').then(x => { S.stats = x; render(); }).catch(() => { /* блок появится или обновится позже */ }); }
 export async function openToday(meta) {
   S.meta = meta;
   render();
-  if (!S.market) getJson(PANEL + '/market').then(x => { S.market = x; render(); }).catch(() => { /* без уровня рынка блок всплеска покажет оба случая */ });
-  if (!S.stats) getJson('data/stats.json').then(x => { S.stats = x; render(); }).catch(() => { /* строка о всплеске появится позже */ });
+  if (!S.stats) loadStats();
   await tick(true);
   if (!S.timer) S.timer = setInterval(tick, 5000);
 }

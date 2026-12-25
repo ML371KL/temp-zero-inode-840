@@ -52,6 +52,8 @@ html[data-theme="light"] .fx{background:radial-gradient(circle at 76% 260px,rgba
 .q{padding:18px 22px 17px;border-left:1px solid var(--hair);display:grid;grid-template-columns:auto 1fr;gap:9px 12px;align-items:baseline;white-space:nowrap}.q:first-child{border-left:0;padding-left:0}
 .q span{grid-column:1/-1;color:var(--soft);font:11px/1 var(--m);letter-spacing:.1em;text-transform:uppercase}.q strong{font:450 20px/1 var(--m);letter-spacing:-.03em}.q em{color:var(--soft);font-size:.72em}.q small{color:var(--soft);font-size:12.5px}
 
+@media (min-width:761px) and (max-width:1330px){.tape:has(>a.q) .q{grid-template-columns:auto;padding-left:14px;padding-right:14px;gap:8px}.tape:has(>a.q) .q:first-child{padding-left:0}}   /* седьмое число влезает на ноутбуке */
+
 /* ---------- панели ---------- */
 .grid{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:14px;margin-top:26px}.s24{grid-column:1/-1}.s15{grid-column:span 15}.s14{grid-column:span 14}.s10{grid-column:span 10}.s9{grid-column:span 9}.s8{grid-column:span 8}
 .panel{position:relative;background:var(--panel);border:1px solid var(--edge);padding:22px 26px 26px;clip-path:polygon(0 0,calc(100% - 22px) 0,100% 22px,100% 100%,22px 100%,0 calc(100% - 22px))}
@@ -139,7 +141,7 @@ body>footer{margin-top:56px;min-height:100px;display:flex;align-items:center;gap
   .now{display:block}.scope{margin:14px auto 0}.copy{padding-top:20px}.stat{font-size:12px}.q{padding:14px 16px 13px}.tape:not(.sum){margin:0 -16px;padding:0 16px}
   .head h2{margin-top:12px}.pick{width:100%}.pick select{flex:1}.tbl td,.tbl th{padding-left:12px}.tbl .c-x,.tbl .c-du,.tbl .c-ch,.tbl .c-sc,.tbl .c-g,.tbl .c-n{display:none}.tbl .c-t{padding-left:0}.tbl .c-t small{max-width:34vw;overflow:hidden;text-overflow:ellipsis}.c-t em{display:block;width:max-content;margin:4px 0 0}.tbl .hd th:nth-child(2){padding-left:0}.tbl .c-ex,.tbl .c-val{font-size:14.5px}
   .tbl .c-px{display:none}.tbl .grp td{white-space:normal;line-height:1.4}
-  .tape.sum{grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr))}.sum .q{padding:14px 0;border-left:0;border-top:1px solid var(--hair)}.sum .q:nth-child(-n+2){border-top:0}#sig-table td,#sig-table th{white-space:normal}.bw{grid-template-columns:52px 54px minmax(0,1fr) 78px;gap:10px}
+  .tape.sum{grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr))}.sum .q{padding:14px 0;border-left:0;border-top:1px solid var(--hair)}#sig-kv .q{grid-template-columns:auto;white-space:normal;padding-right:12px}.sum .q:nth-child(-n+2){border-top:0}#sig-table td,#sig-table th{white-space:normal}.bw{grid-template-columns:52px 54px minmax(0,1fr) 78px;gap:10px}
   .filters input[type="search"]{width:100%}.chip-group{flex-wrap:wrap}.table-wrap{padding:14px 14px 6px}.gate{padding:34px 24px 24px}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.fx .glow{display:none}}

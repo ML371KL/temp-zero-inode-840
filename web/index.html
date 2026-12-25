@@ -8,20 +8,20 @@
 <title>Инсайдерский радар</title>
 <link rel="icon" href="data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'&gt;&lt;rect width='32' height='32' fill='%23031014'/&gt;&lt;g fill='none' stroke='%2367b8ff'&gt;&lt;circle cx='16' cy='16' r='12' stroke-opacity='.5'/&gt;&lt;circle cx='16' cy='16' r='6' stroke-opacity='.7'/&gt;&lt;path d='M16 16 24 7' stroke-width='2.4'/&gt;&lt;/g&gt;&lt;circle cx='21' cy='20' r='2.4' fill='%2371f6ff'/&gt;&lt;/svg&gt;">
 <link rel="preload" href="geist-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=20261226a">
+<link rel="stylesheet" href="style.css?v=20261226c">
   <!-- Один выпуск — одна метка у всех файлов: браузер не смешает новую страницу со старым модулем из кэша -->
   <script type="importmap">
   { "imports": {
-    "./fmt.js": "./fmt.js?v=20261226a",
-    "./botfeed.js": "./botfeed.js?v=20261226a",
-    "./live.js": "./live.js?v=20261226a",
-    "./today.js": "./today.js?v=20261226a",
-    "./radar.js": "./radar.js?v=20261226a",
-    "./surge.js": "./surge.js?v=20261226a",
-    "./botsplit.js": "./botsplit.js?v=20261226a",
-    "./calendar.js": "./calendar.js?v=20261226a",
-    "./charts.js": "./charts.js?v=20261226a",
-    "./stale.js": "./stale.js?v=20261226a"
+    "./fmt.js": "./fmt.js?v=20261226c",
+    "./botfeed.js": "./botfeed.js?v=20261226c",
+    "./live.js": "./live.js?v=20261226c",
+    "./today.js": "./today.js?v=20261226c",
+    "./radar.js": "./radar.js?v=20261226c",
+    "./surge.js": "./surge.js?v=20261226c",
+    "./botsplit.js": "./botsplit.js?v=20261226c",
+    "./calendar.js": "./calendar.js?v=20261226c",
+    "./charts.js": "./charts.js?v=20261226c",
+    "./stale.js": "./stale.js?v=20261226c"
   } }
   </script>
   <script>
@@ -107,7 +107,7 @@
         <p class="status" id="day-status" aria-live="polite"></p>
       </section>
       <section class="panel s24" id="p-surge" aria-labelledby="sg-t" hidden><div class="p-top"><b>04</b><span>Всплеск покупок инсайдеров</span><span class="stat" id="sg-st"></span></div>
-        <div class="fpi"><div><h2 id="sg-t"></h2><p class="desc" id="sg-s"></p><div class="sg-row"><p id="sg-z"></p><p class="desc">стандартных отклонений от обычного числа покупающих компаний. Всплеск — от&nbsp;+2</p></div><div id="sg-chart"></div></div>
+        <div class="fpi"><div><h2 id="sg-t"></h2><p class="desc" id="sg-s"></p><div class="sg-row"><p id="sg-z"></p><p class="desc">стандартных отклонений от обычного числа покупающих компаний<span id="sg-zm"></span>. Всплеск — от&nbsp;+2</p></div><div id="sg-chart"></div></div>
           <div><p class="sg-h">Что было с рынком США после прошлых всплесков. Обычный год — +15%</p><div id="sg-parts"></div></div></div>
         <details class="more"><summary>Все всплески <span id="sg-n"></span></summary><div class="scroll"><table class="tbl" id="sg-table"></table></div></details>
         <p class="status">Это фон для рынка, а не сигнал к сделке. Провал — август 2007 года: −10% за год, а по пути к 2009-му рынок потерял половину. Отрасли с самым сильным всплеском рынок потом не обгоняли, лучшего индекса данные тоже не выделяют. На сделки бота всплеск не влияет.</p></section>
@@ -122,7 +122,7 @@
         <p class="status" id="fpi-note"></p></section>
       <section class="panel s24" id="p-shadow" aria-labelledby="sh-t" hidden><div class="p-top"><b>11</b><span>Теневые варианты</span></div><h2 id="sh-t"></h2><p class="desc" id="sh-s"></p>
         <div class="scroll"><table class="tbl" id="sh-table"></table></div>
-        <p class="status">Все считаются одинаково: по аукционам, с хеджем, до комиссий. «План бота» — за те же дни. До 11 декабря капитал был $15 тыс., дальше $100 тыс. Бледная полоса: разница может быть случайной.</p></section>
+        <p class="status">Все считаются одинаково: по аукционам, с хеджем, до комиссий. «План бота» — за те же дни. До 11 декабря капитал был $15 тыс., дальше $100 тыс. Если разброс — от минуса до плюса, разница может быть случайной.</p></section>
     </div>
     <details class="panel log-card" id="log-card"><summary><b>12</b> Все сделки бота <span id="log-n"></span></summary><div class="scroll"><table id="log" class="tbl"></table></div></details>
   </section>
@@ -272,7 +272,7 @@
         <li><b>Издержки.</b> В строках списка считается 0,10% на круг при обороте от $30 млн и 0,15% при $10–30 млн; перевес держится до 0,3–0,4%.
           Оборот $30–100 млн — самый слабый уровень, поэтому порог $10 млн.</li>
         <li><b>Не удерживать.</b> На третьей-пятой сессии эффекта уже нет, ночь D+1→D+2 даёт минус; трёхмесячный набор «у максимума» не работает.</li>
-        <li><b>Всплеск покупок</b> — число компаний, где покупают инсайдеры, за три месяца выше среднего за 36 прошлых на два стандартных отклонения. С 1982 года таких случаев 12: через год рынок был выше в 11, в среднем +25% против обычных +15%, но почти вся прибавка — после падений от 10%. Правило «вернуться в рынок» для панели 837 проверка не подтвердила (просадка хуже, Шарп не растёт).</li>
+        <li><b>Всплеск покупок</b> — число компаний, где покупают инсайдеры (сумма за три месяца), выше среднего за 36 прошлых месяцев на два стандартных отклонения. С 1982 года таких случаев 12: через год рынок был выше в 10, в одном остался на месте, в одном упал; в среднем +25% против обычных +15%. Вся прибавка — после падений от 10%: после меньших было +10%, хуже обычного года. Правило «вернуться в рынок» для панели 837 проверка не подтвердила (просадка хуже, Шарп не растёт).</li>
         <li><b>Не инвестиционная рекомендация.</b> Историческая статистика не обещает будущей доходности.</li>
       </ul>
       <p>Методика, проверки и отброшенные идеи — в
@@ -284,6 +284,6 @@
 <footer class="w"><span>Данные SEC EDGAR, цены Yahoo Finance, результат из книги бота</span>
   <a href="https://github.com/ML371KL/temp-zero-inode-840/blob/main/docs/%D0%A7%D0%A2%D0%9E-%D0%A0%D0%90%D0%91%D0%9E%D0%A2%D0%90%D0%95%D0%A2.md" target="_blank" rel="noopener">Как это считается</a><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span></footer>
 
-<script type="module" src="app.js?v=20261226a"></script>
+<script type="module" src="app.js?v=20261226c"></script>
 </body>
 </html>

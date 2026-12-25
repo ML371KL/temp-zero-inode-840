@@ -135,9 +135,24 @@ export async function pageTests(ok, okAsync) {
   ok('всплеск: сила к пяти годам, случаи по глубине падения, уровень рынка', () => {
     const H = (last, old) => ({ asOf: '2026-12', z: 2.3, surge: true, thr: 2, history: Array.from({ length: 60 }, (_, i) => ({ m: `${2022 + Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`, b: 1, b3: i === 59 ? last : (i < 24 ? old : 700) + (i * i * 7) % 23, z: 0 })) });
     assert.equal(surgeState(H(900, 1000)).weak, true, 'прежде бывало и больше'); assert.equal(surgeState(H(1500, 700)).weak, false);
-    assert.deepEqual([after(true).n, after(true).up, after(false).n, after(false).up], [7, 7, 5, 4]); near(after(true).mean, 0.3533, 1e-3); near(after(false).mean, 0.0978, 1e-3); assert.equal(EPISODES.length, 12);
+    // сила — по всем месяцам всплеска: сильный первый месяц не даёт слабому второму переименовать всплеск; месяц без пяти лет истории не в счёт
+    const Z = (hot, b3) => { const x = H(b3, 1000); x.history.forEach((y, i) => { if (hot[i]) { y.b3 = hot[i]; y.z = 2.1; } }); return surgeState(x); };
+    assert.equal(Z({ 58: 1600 }, 900).weak, false); assert.equal(Z({ 58: 900 }, 900).weak, true); assert.equal(Z({ 47: 900, 53: 900 }, 900).weak, true);
+    assert.deepEqual([after(true).n, after(true).up, after(false).n, after(false).up], [7, 7, 5, 3]); near(after(true).mean, 0.3533, 1e-3); near(after(false).mean, 0.0954, 1e-3); assert.equal(EPISODES.length, 12);
     const Y = (c, p) => ({ chart: { result: [{ meta: { regularMarketPrice: p, regularMarketTime: 5 }, indicators: { quote: [{ close: c }] } }] } }), C = Array(249).fill(100);
-    near(Q.drawdown(Y([...C, 200, null], 190)).dd, -0.05); assert.equal(Q.drawdown(Y([...C, 200], 210)).dd, 0); assert.equal(Q.drawdown(Y([200], 190)), null); assert.equal(Q.drawdown(null), null);
+    near(Q.drawdown(Y([...C, 200, null], 190)).dd, -0.05); near(Q.drawdown(Y([1000, ...C, ...C, 200], 190)).dd, -0.05, 1e-9); assert.equal(Q.drawdown(Y([...C, 200], 210)).dd, 0); assert.equal(Q.drawdown(Y([200], 190)), null); assert.equal(Q.drawdown(null), null);
+  });
+  ok('всплеск: год от первого месяца, уровень — последний полный месяц, просадка — на конец месяца', () => {
+    const f = tail => { const c = new Map(); let y = 2022, m = 1; for (let i = 0; i < 48 + tail.length; i++) { c.set(`${y}-${String(m).padStart(2, '0')}`, i < 47 ? 90 + (i * i * 7) % 23 : i === 47 ? 200 : tail[i - 48]); if (++m > 12) { m = 1; y++; } } return surgeState(breadth(c, { partialFrom: [...c.keys()].at(-1) })); };
+    const jan = f([170, 2]); assert.deepEqual([jan.kind, jan.start, jan.m], ['on', '2025-12', '2026-01'], 'два месяца подряд — один всплеск');
+    const rest = n => [170, ...Array(n).fill(100), 2], y1 = f(rest(5)); assert.deepEqual([y1.kind, y1.start, y1.m, y1.at, y1.left], ['after', '2025-12', '2026-02', '2026-06', 6]);
+    assert.equal(f(rest(10)).left, 1); assert.equal(f(rest(11)).kind, 'none', 'нуля месяцев не бывает');
+    // перерыв до полугода — тот же всплеск, больше — новый со своим годом: обвал через полгода с лишним после слабого всплеска не достаётся слабому. Порог держат 12.2025–02.2026
+    const again = n => f([...Array(n).fill(100), 900, 2]); assert.deepEqual([again(7).kind, again(7).start, again(7).m], ['on', '2025-12', '2026-08']); assert.deepEqual([again(8).kind, again(8).start, again(8).m], ['on', '2026-09', '2026-09']);
+    const late = f([...Array(8).fill(100), 900, ...Array(6).fill(100), 2]); assert.deepEqual([late.kind, late.start], ['after', '2026-09']); assert.ok(late.left > 0);
+    const none = f(rest(12)); assert.equal(none.at, '2027-01'); assert.ok(none.z > -2, 'неполный месяц — не уровень');
+    const day = i => Date.UTC(2025, 11, 1, 21) / 1000 + i * 86400, body = { chart: { result: [{ meta: { regularMarketPrice: 80, regularMarketTime: day(399) }, timestamp: Array.from({ length: 400 }, (_, i) => day(i)), indicators: { quote: [{ close: Array.from({ length: 400 }, (_, i) => (i < 396 ? 100 : 80)) }] } }] } };
+    const d = Q.drawdown(body); near(d.dd, -0.2); assert.equal(d.ends['2026-12'], 0); near(d.ends['2027-01'], -0.2);
   });
   ok('живые цены: подтверждённое открытие не теряется и не меняется, цена не откатывается назад', () => {
     const D = '2026-12-24';
