@@ -2,7 +2,8 @@
 
 Бот сам строит тени каждое утро и считает их вечером по аукционам, с хеджем и до комиссий (файл дня: shadow.plans, result.shadow). Здесь — только
 сумма. План бота считается по тем же правилам (план по принтам), а не по счёту: отказ IBKR в заявке теням неизвестен и иначе стал бы их «заслугой».
-Показываются варианты, которые бот считает сейчас (есть в последнем дне); у каждого свой срок.
+Показываются варианты, которые бот считает сейчас (есть в последнем дне); у каждого свой срок. nz — дни, в которые вариант разошёлся с планом:
+страница делает вывод и показывает разброс от 20 дней и 10 расхождений (в первый день разброс — одна точка, и любой вариант «лучше» или «хуже»).
 """
 from __future__ import annotations
 
@@ -35,10 +36,10 @@ def plan_usd(ds: dict, lines: list) -> float | None:
 
 
 def spread(v: list) -> tuple:
-    """95%: перевыборка дней, зерно постоянное — одни и те же дни дают одни и те же числа."""
+    """99%: перевыборка дней, зерно постоянное — одни и те же дни дают одни и те же числа. Не 95%: вариантов несколько, а смотрят на них каждый вечер."""
     rnd = random.Random(840)
     s = sorted(sum(rnd.choices(v, k=len(v))) for _ in range(4000))
-    return round(s[100]), round(s[3899])
+    return round(s[20]), round(s[3979])
 
 
 def block(files: dict) -> dict | None:
@@ -52,7 +53,11 @@ def block(files: dict) -> dict | None:
         res = {r["variant"]: r for r in (ds.get("result") or {}).get("shadow") or []}
         base = plan_usd(ds, (ds.get("plan") or {}).get("lines") or [])
         last = plans
+        cap = (ds.get("plan") or {}).get("capital")
         for p in plans:
+            # план урезан (позиция, застрявшая с прошлых дней, или мал счёт), а тени бот строит на полный капитал: разница была бы не от правила
+            if cap is not None and p.get("capital") and cap < 0.95 * p["capital"]:
+                continue
             r = res.get(p["variant"])
             if base is None or not r or r.get("missing"):
                 # в пустой день бот итога теней не пишет: у варианта без строк это честный ноль, со строками — день не посчитан
@@ -66,6 +71,6 @@ def block(files: dict) -> dict | None:
         if v:
             d = [a - b for _, a, b, _ in v]
             lo, hi = spread(d)
-            rows.append({"k": p["variant"], "K": p["K"], "f": round(p["f"], 4), "from": v[0][0], "upTo": v[-1][0], "n": len(v), "tr": sum(x[3] for x in v),
+            rows.append({"k": p["variant"], "K": p["K"], "f": round(p["f"], 4), "from": v[0][0], "upTo": v[-1][0], "n": len(v), "nz": sum(abs(x) >= 0.5 for x in d), "tr": sum(x[3] for x in v),
                          "usd": round(sum(x[1] for x in v), 2), "base": round(sum(x[2] for x in v), 2), "lo": lo, "hi": hi})
     return {"rows": rows} if rows else None

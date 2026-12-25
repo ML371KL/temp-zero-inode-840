@@ -67,11 +67,14 @@ export function needOpens(quotes, opens, day) {
 // Сессия ответа — самая поздняя дата среди цен: бумага без сделок сегодня остаётся со вчерашней датой и открытия не получает
 export const sessionDay = quotes => Object.values(quotes).map(q => nyParts(q.t).day).sort().at(-1) ?? null;
 
-// Насколько S&P 500 ниже максимума закрытий за год: дневной график (range=1y) → { p, dd, t } или null. Нужен блоку «Всплеск покупок»
+// Насколько S&P 500 ниже максимума закрытий за год: дневной график (range=2y) → { p, dd, t, ends } или null. Нужен блоку «Всплеск покупок».
+// ends — та же просадка на последнем закрытии каждого месяца: случай всплеска определяет конец его первого месяца, а не сегодняшний день
 export function drawdown(body) {
-  const r = body?.chart?.result?.[0], m = r?.meta, p = pos(m?.regularMarketPrice), c = (r?.indicators?.quote?.[0]?.close ?? []).filter(v => pos(v) !== null);
+  const r = body?.chart?.result?.[0], m = r?.meta, p = pos(m?.regularMarketPrice), ts = r?.timestamp ?? [], bars = (r?.indicators?.quote?.[0]?.close ?? []).map((v, i) => [v, ts[i]]).filter(x => pos(x[0]) !== null), c = bars.map(x => x[0]);
   if (p === null || c.length < 200) return null;
-  return { p, dd: Math.round((p / Math.max(p, ...c) - 1) * 1e4) / 1e4, t: pos(m.regularMarketTime) };
+  const rel = (v, a) => Math.round((v / Math.max(v, ...a) - 1) * 1e4) / 1e4, ends = {};
+  bars.forEach(([v, t], i) => { if (i >= 199 && pos(t) !== null) ends[nyParts(t).day.slice(0, 7)] = rel(v, c.slice(Math.max(0, i - 251), i + 1)); });
+  return { p, dd: rel(p, c.slice(-252)), t: pos(m.regularMarketTime), ends };
 }
 
 // Сводка бота, которую принимает хранилище: известная версия, живой этап, дни по порядку, без лишних полей верхнего уровня

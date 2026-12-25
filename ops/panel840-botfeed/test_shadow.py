@@ -37,7 +37,13 @@ class T(unittest.TestCase):
         m["result"]["shadow"][0]["missing"] = ["AAA"]
         self.assertEqual([(r["n"], r["usd"]) for r in shadow.block({"1": ds(100, 50.0), "2": e, "3": m})["rows"]], [(2, 50.0)])
         self.assertIsNone(shadow.block({}))
+        self.assertEqual([r["nz"] for r in shadow.block({"1": ds(100, 50.0), "2": e, "3": ds(100, 90.0)})["rows"]], [1])      # план — 90: разошёлся один день
         self.assertIsNone(shadow.block({"1": {"plan": {}}}))
+
+    def test_cut_plan_is_not_compared(self):
+        cut = ds(100, 90.0)
+        cut["plan"]["capital"], cut["shadow"]["plans"][0]["capital"] = 67000.0, 100000.0
+        self.assertEqual([r["n"] for r in shadow.block({"1": ds(100, 90.0), "2": cut})["rows"]], [1])
 
 
 if __name__ == "__main__":

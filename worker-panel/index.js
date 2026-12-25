@@ -120,12 +120,12 @@ async function handleLive(url, origin, ctx) {
 
 // Уровень рынка для блока «Всплеск покупок»: раз в час на узел
 async function handleMarket(origin, ctx) {
-  const cache = caches.default, hit = await get(cache, 'market');
+  const cache = caches.default, hit = await get(cache, 'market2');
   if (hit) return json(hit, 200, origin, { 'X-Cache': 'hit' });
-  const r = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=1y', { headers: { 'User-Agent': UA, 'Accept': 'application/json' } }).catch(() => null);
+  const r = await fetch('https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&range=2y', { headers: { 'User-Agent': UA, 'Accept': 'application/json' } }).catch(() => null);
   const x = r?.ok ? drawdown(await r.json().catch(() => null)) : null;
   if (!x) return json({ error: 'источник молчит' }, 502, origin);
-  ctx.waitUntil(put(cache, 'market', x, 3600));
+  ctx.waitUntil(put(cache, 'market2', x, 3600));
   return json(x, 200, origin);
 }
 
