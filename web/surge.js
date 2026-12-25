@@ -3,6 +3,7 @@
 // Месяц идёт — его число ещё растёт (новые эмитенты только добавляются), поэтому перешедший порог неполный месяц почти наверняка останется всплеском.
 // Не перешедший — ничего не значит: в сумме трёх месяцев он пока почти пустой (в первые дни отклонение −2…−4), и как уровень не показывается.
 export const HOLD = 12;             // месяцев после всплеска, за которые мерили рынок
+export const GAP = 6;               // перерыв больше полугода — новый всплеск. В таблице ниже так и есть: 12.2014 и 08.2015 — два, 05–06 и 12.1994 — один
 const num = v => typeof v === 'number' && Number.isFinite(v);
 const diff = (a, b) => (Number(a.slice(0, 4)) - Number(b.slice(0, 4))) * 12 + Number(a.slice(5)) - Number(b.slice(5));
 
@@ -32,9 +33,11 @@ export function surgeState(b) {
   // сила к пяти годам: трёхлетняя база после тихих лет низкая, и порог берётся легче (12.2026: 2,3 к трём годам и 0,8 к пяти; в 2008, 2015, 2018 и 2020 к пяти было больше 2, в 12.2014 — 1,2)
   const long = i => { const p = h.slice(Math.max(0, i - 60), i).map(x => x.b3); if (p.length < 48) return null; const m = p.reduce((a, v) => a + v, 0) / p.length; return (h[i].b3 - m) / Math.sqrt(p.reduce((a, v) => a + (v - m) ** 2, 0) / (p.length - 1)); };
   const hit = x => !x.p && num(x.z) && x.z >= thr;
-  // всплеск начинается с первого месяца после года без всплесков: от него и мерили рынок
-  const start = x => { let s = x; for (const y of h.slice(0, h.indexOf(x)).reverse()) if (hit(y) && diff(s.m, y.m) <= HOLD) s = y; return s.m; };
-  const pack = (kind, x, s = x) => { const i = h.indexOf(x), z5 = long(i); return { kind, m: s.m, start: start(s), at: x.m, z: x.z, b3: x.b3, need: need(i), z5, weak: x === s && z5 !== null && z5 < thr, thr, cur: cur && x !== cur ? cur : null }; };
+  // всплеск начинается с первого месяца после перерыва: от него и мерили рынок. С перерывом в год обвал через 8 месяцев после слабого всплеска достался бы слабому
+  const start = x => { let s = x; for (const y of h.slice(0, h.indexOf(x)).reverse()) if (hit(y) && diff(s.m, y.m) <= GAP) s = y; return s.m; };
+  // слабый — если ни один его месяц не взял порог к пяти годам: 01.2019 (1,8) не делает слабым всплеск 12.2018 (2,3)
+  const weak = (x, from) => h.filter(y => y === x || (hit(y) && y.m >= from && y.m < x.m)).every(y => { const v = long(h.indexOf(y)); return v !== null && v < thr; });
+  const pack = (kind, x, s = x) => { const i = h.indexOf(x), from = start(s); return { kind, m: s.m, start: from, at: x.m, z: x.z, b3: x.b3, need: need(i), z5: long(i), weak: x === s && weak(x, from), thr, cur: cur && x !== cur ? cur : null }; };
   if (b.surge && full >= 0) return pack('on', h[full]);
   if (cur && cur.z >= thr && cur.b3 >= (need(h.length - 1) ?? 0)) return pack('forming', cur);
   const was = h.filter(hit).at(-1), top = h[full] ?? last, left = was ? HOLD - diff(b.asOf, start(was)) : 0;

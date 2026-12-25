@@ -144,6 +144,9 @@ export async function pageTests(ok, okAsync) {
     const jan = f([170, 2]); assert.deepEqual([jan.kind, jan.start, jan.m], ['on', '2025-12', '2026-01'], 'два месяца подряд — один всплеск');
     const rest = n => [170, ...Array(n).fill(100), 2], y1 = f(rest(5)); assert.deepEqual([y1.kind, y1.start, y1.m, y1.at, y1.left], ['after', '2025-12', '2026-02', '2026-06', 6]);
     assert.equal(f(rest(10)).left, 1); assert.equal(f(rest(11)).kind, 'none', 'нуля месяцев не бывает');
+    // перерыв до полугода — тот же всплеск, больше — новый со своим годом: обвал через полгода с лишним после слабого всплеска не достаётся слабому. Порог держат 12.2025–02.2026
+    const again = n => f([...Array(n).fill(100), 900, 2]); assert.deepEqual([again(7).kind, again(7).start, again(7).m], ['on', '2025-12', '2026-08']); assert.deepEqual([again(8).kind, again(8).start, again(8).m], ['on', '2026-09', '2026-09']);
+    const late = f([...Array(8).fill(100), 900, ...Array(6).fill(100), 2]); assert.deepEqual([late.kind, late.start], ['after', '2026-09']); assert.ok(late.left > 0);
     const none = f(rest(12)); assert.equal(none.at, '2027-01'); assert.ok(none.z > -2, 'неполный месяц — не уровень');
     const day = i => Date.UTC(2025, 11, 1, 21) / 1000 + i * 86400, body = { chart: { result: [{ meta: { regularMarketPrice: 80, regularMarketTime: day(399) }, timestamp: Array.from({ length: 400 }, (_, i) => day(i)), indicators: { quote: [{ close: Array.from({ length: 400 }, (_, i) => (i < 396 ? 100 : 80)) }] } }] } };
     const d = Q.drawdown(body); near(d.dd, -0.2); assert.equal(d.ends['2026-12'], 0); near(d.ends['2027-01'], -0.2);
