@@ -22,6 +22,14 @@ export function cleanFeed(raw) {
   return raw;
 }
 
+// «Если бы бот брал иностранные» (ops/panel840-botfeed/fpi.py). Числа — в долларах; негодный свод не показывается, на деньги бота он не влияет
+export function cleanFpi(raw) {
+  if (!raw || !DAY.test(raw.from ?? '') || !DAY.test(raw.upTo ?? '') || !['n', 'ev', 'in', 'out', 'inUsd', 'outUsd', 'usd', 'lo', 'hi'].every(k => num(raw[k])) || !Array.isArray(raw.rows) || !Array.isArray(raw.miss)) return null;
+  const legs = a => Array.isArray(a) && a.every(x => typeof x?.[0] === 'string' && num(x[1]));
+  if (!raw.rows.every(r => DAY.test(r?.d ?? '') && legs(r.in) && legs(r.out) && num(r.usd)) || Math.abs(raw.rows.reduce((a, r) => a + r.usd, 0) - raw.usd) > 0.5) return null;
+  return raw;
+}
+
 const mean = a => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
 const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 

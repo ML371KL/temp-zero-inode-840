@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # python3 -I не добавляет папку сценария, рядом лежит fpi.py
+
 VERSION = 1
 NY = ZoneInfo("America/New_York")
 STATE = Path(os.environ.get("IB840_STATE", "/var/lib/ib840"))
@@ -166,6 +168,16 @@ def build(state: Path, now: datetime) -> dict:
             "left": left, "days": hist, "today": today_block(ny_day, cur, base) if cur else None}
 
 
+def fpi_block(path: Path) -> dict | None:
+    """Свод «если бы бот брал иностранные» (fpi.py). Любая беда с ним — сводка бота уходит без него."""
+    try:
+        from fpi import block
+        return block(read(path))
+    except Exception as e:  # noqa: BLE001 — деньги бота важнее справочной строки
+        print(f"fpi: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
 def write(path: Path, data: dict) -> bool:
     """Атомарная запись. Без изменений (кроме built) файл не трогается, пока не прошёл HEARTBEAT_MIN."""
     old = read(path)
@@ -173,6 +185,11 @@ def write(path: Path, data: dict) -> bool:
         age = datetime.fromisoformat(data["built"].replace("Z", "+00:00")) - datetime.fromisoformat(old["built"].replace("Z", "+00:00"))
         if timedelta(0) <= age < timedelta(minutes=HEARTBEAT_MIN):
             return False
+    write_json(path, data)
+    return True
+
+
+def write_json(path: Path, data: dict) -> None:
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -182,11 +199,13 @@ def write(path: Path, data: dict) -> bool:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return True
 
 
 def main() -> int:
     data = build(STATE, datetime.now(timezone.utc))
+    fpi = fpi_block(OUT.parent / "fpi.json")
+    if fpi:
+        data["fpi"] = fpi
     if "--print" in sys.argv:
         print(json.dumps(data, ensure_ascii=False))
         return 0
