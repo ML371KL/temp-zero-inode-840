@@ -1,0 +1,12 @@
+# После ночной сборки списка (22:03 ET) и вечернего плана бота (22:20); утром — повтор, если сборка опоздала
+[Unit]
+Description=Панель 840 · план бота с иностранными бумагами, раз в сутки
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 22:50:20 America/New_York
+OnCalendar=Tue..Sat *-*-* 06:50:20 America/New_York
+AccuracySec=1s
+Unit=panel840-fpi.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,46 @@
+# «Если бы бот брал иностранные»: раз в сутки, без сети и заявок. Код отбора — из пакета бота, поэтому его правила здесь не повторяются.
+[Unit]
+Description=Панель 840 · план бота с иностранными бумагами (только расчёт)
+
+[Service]
+Type=oneshot
+User=ib840
+Group=ib840
+Environment=PYTHONUNBUFFERED=1 LANG=C.UTF-8
+ExecStart=/opt/ib840/venv/bin/python -I -B /usr/local/lib/panel840/fpi.py
+RuntimeDirectory=panel840
+# список и справочник бирж ночной сборки: каталог сборки закрыт, поэтому сюда вносятся только эти два файла
+BindReadOnlyPaths=/var/lib/insider840-morning/site/data/morning.json:/run/panel840/morning.json
+BindReadOnlyPaths=/var/lib/insider840-morning/repo/reference/tickers.json:/run/panel840/tickers.json
+StateDirectory=panel840
+StateDirectoryMode=0755
+UMask=0022
+TimeoutStartSec=60
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=20%
+MemoryMax=256M
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/ib840 /etc/ib840
+InaccessiblePaths=-/etc/ib840/secrets -/var/lib/ib840/gw-live -/var/lib/ib840/gw-paper -/var/lib/ib840/home
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+IPAddressDeny=any
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native

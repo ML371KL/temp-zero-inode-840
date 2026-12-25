@@ -108,6 +108,12 @@ export async function pageTests(ok, okAsync) {
     const q = { A: { p: 5, t, o: 4 } };
     assert.equal(L.pickQuotes({ src: 'quote', quotes: q }, D).A.o, null); assert.equal(L.pickQuotes({ src: 'chart', quotes: q }, D).A.o, null, 'прежний воркер берёт его из дневного бара'); assert.equal(L.pickQuotes({ src: 'quote', day: D, quotes: q }, D).A.o, 4);
   });
+  ok('иностранные в плане бота: негодный свод не показывается и деньги бота не трогает', () => {
+    const X = () => ({ from: '2026-11-19', upTo: '2026-12-24', n: 25, ev: 3, in: 2, out: 1, inUsd: 30, outUsd: -20, usd: 50, lo: -10, hi: 90, miss: ['2026-12-28'], rows: [{ d: '2026-12-17', in: [['BRSL', 10], ['TEN', 20]], out: [['MTDR', -20]], usd: 50 }] });
+    assert.ok(B.cleanFpi(X())); for (const m of [x => { x.usd = 51; }, x => { x.lo = null; }, x => { x.rows[0].in = [['A']]; }, x => { delete x.miss; }]) { const x = X(); m(x); assert.equal(B.cleanFpi(x), null); }
+    assert.equal(B.cleanFpi(undefined), null); assert.ok(B.cleanFeed({ ...FEED(), fpi: 'мусор' }));
+    assert.ok(Q.checkFeed(JSON.stringify({ ...FEED(), fpi: X() })).ok, 'воркер пропускает поле fpi');
+  });
   ok('живые цены: подтверждённое открытие не теряется и не меняется, цена не откатывается назад', () => {
     const D = '2026-12-24';
     let m = L.mergeDay(null, D, { A: { p: 5, t: 100, o: 4 }, IWM: { p: 250, t: 100, o: null } });

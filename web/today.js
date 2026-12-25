@@ -5,7 +5,7 @@
 //  · список дня — morning.json (сборка на сервере и на GitHub, как раньше);
 //  · цены «сейчас» — воркер панели; у бумаг бота вход — цена его исполнения, у остальных — подтверждённое открытие.
 import { esc, trunc, cls, word, plural, monthRu, fmtNum, fmtSgn, fmtPct, fmtShare, fmtPrice, fmtMoney, fmtUsd, fmtDate, fmtDateLong, fmtDow, fmtDowAcc, nice } from './fmt.js';
-import { cleanFeed, totals, botDay } from './botfeed.js';
+import { cleanFeed, cleanFpi, totals, botDay } from './botfeed.js';
 import { nyNow, nyMoment, session, takeAnswer, restoreDay, liveRow, pxNow, iwmChange, feedLate, ySym, closeMin, OPEN_MIN } from './live.js';
 import { pickBotSplit } from './botsplit.js';
 import { layout, labelBox } from './radar.js';
@@ -435,7 +435,7 @@ function renderSignal() {
   const from = x => (x ? `с ${fmtDate(x)}` : ''), chk = S.split?.check;
   const rows = [t?.edge.n ? ['Бот', `до трёх лучших в день, ${from(t.since)}`, t.edge.n, t.edge.mean, t.edge.net] : chk?.n ? ['Бот', `до трёх лучших в день, ${from(chk.since)}`, chk.n, chk.gross, chk.net] : null,
     c?.main?.n ? ['Весь список', `скор от 2, ${from(c.from)}`, c.main.n, c.main.iwm.mean, c.main.iwm.net] : null, c?.all?.n ? ['Все от $10 млн', `любой скор, ${from(c.from)}`, c.all.n, c.all.iwm.mean, c.all.iwm.net] : null,
-    c?.fpi?.n ? ['Иностранные', `бот не берёт, ${from(c.fpi.from)}`, c.fpi.n, c.fpi.iwm.mean, c.fpi.iwm.net] : null].filter(Boolean);
+  ].filter(Boolean);
   $('#sig-table').innerHTML = '<tr class="hd"><th>К IWM на одну сделку</th><th class="num">Сделок</th><th class="num c-g">До издержек</th><th class="num">После издержек</th></tr>' + rows.map(r => `<tr><td>${r[0]}<small>${r[1]}</small></td><td class="num">${fmtNum(r[2])}</td><td class="num c-g">${fmtPct(r[3], 2)}</td><td class="num ${cls(r[4] * 100, 2)}">${fmtPct(r[4], 2)}</td></tr>`).join('');
   if (h) {
     const p = h.params ?? {}, sp = h.spread ?? {}, q = (a, v, s2) => `<div class="q"><span>${a}</span><strong>${v}</strong><small>${s2}</small></div>`;
@@ -452,6 +452,20 @@ function zLine(h, w) {
     <text x="0" y="${H - 5}" class="ax">${fmtDate(pts[0].d)}</text><text x="${w - R}" y="${H - 5}" class="ax" text-anchor="end">${fmtDate(pts[n - 1].d)}</text></svg>`;
 }
 
+// ---------- 09: если бы бот брал иностранные ----------
+function renderFpi() {
+  const el = $('#p-fpi'), x = S.feed ? cleanFpi(S.feed.fpi) : null;
+  if (!x) { el.hidden = true; return; } el.hidden = false;
+  const c = v => cash(v / S.feed.cap), k = v => cashCls(v / S.feed.cap), legs = a => a.map(([t, v]) => `${esc(t)} <span class="${k(v)}">${c(v)}</span>`).join(', ') || '—', big = Math.max(Math.abs(x.inUsd), Math.abs(x.outUsd), 1);
+  $('#fpi-t').textContent = c(x.usd); $('#fpi-t').className = 'big2 ' + k(x.usd);
+  $('#fpi-s').textContent = `на столько ${x.usd < 0 ? 'меньше' : 'больше'} заработал бы бот с ${fmtDate(x.from)}, если бы иностранные бумаги стояли в общей очереди. ` + (x.lo <= 0 && x.hi >= 0 ? `Пока это может быть случайностью: разброс от ${c(x.lo)} до ${c(x.hi)}.` : `Разброс от ${c(x.lo)} до ${c(x.hi)}.`);
+  $('#fpi-parts').innerHTML = [['Попали бы в план', x.in, x.inUsd, `из ${x.ev}, прошедших фильтры бота`], ['Вытеснили бы', x.out, x.outUsd, 'столько эти бумаги принесли сами']]
+    .map(([a, n, v, s]) => `<div class="pt"><div><b>${a} ${n}</b><strong class="${k(v)}">${c(v)}</strong></div><span class="pb mid"><i class="${v >= 0 ? 'ac' : 'dn'}" style="${side(v, big)}"></i></span><small>${s}</small></div>`).join('');
+  $('#fpi-n').textContent = plural(x.rows.length, 'день', 'дня', 'дней');
+  $('#fpi-table').innerHTML = '<tr class="hd"><th>День</th><th>Попали бы</th><th>Вытеснили бы</th><th class="num">Разница</th></tr>' + [...x.rows].reverse().map(r => `<tr><td>${fmtDate(r.d)}</td><td>${legs(r.in)}</td><td>${legs(r.out)}</td><td class="num ${k(r.usd)}">${c(r.usd)}</td></tr>`).join('');
+  $('#fpi-note').textContent = `Расчёт, а не сделки: правила и размеры бота, капитал от $100 тыс., с хеджем и комиссиями. Отказы IBKR не учтены. Посчитано ${plural(x.n, 'день', 'дня', 'дней')} по ${fmtDate(x.upTo)}.` + (x.miss.length ? ` Не посчитано: ${x.miss.map(d => fmtDate(d)).join(', ')}.` : '');
+}
+
 // ---------- 08: лучшие и худшие ----------
 function renderBest() {
   const card = $('#p-best'); if (!S.feed) { card.hidden = true; return; } card.hidden = false;
@@ -460,7 +474,7 @@ function renderBest() {
   $('#best').innerHTML = tr.slice(0, half).map(row).join('') + '<p class="cut"></p>' + (half ? tr.slice(-half) : []).map(row).join('');
 }
 
-// ---------- 09: все сделки ----------
+// ---------- 10: все сделки ----------
 function renderLog() {
   const card = $('#log-card'); if (!S.feed) { card.hidden = true; return; } card.hidden = false;
   $('#log-n').textContent = `${plural(S.feed.days.reduce((a, d) => a + d.tr.length, 0), 'сделка', 'сделки', 'сделок')} за ${plural(S.feed.days.length, 'день', 'дня', 'дней')}`;
@@ -477,7 +491,7 @@ $('#log-card').addEventListener('toggle', renderLog);
 // Сбой одного раздела не гасит остальные
 function render() {
   if (!visible()) return;
-  for (const f of [renderTape, renderNow, renderMoney, renderDay, renderCalendar, renderStop, renderParts, renderSignal, renderBest, renderLog]) { try { f(); } catch (e) { console.error('[экран]', f.name, e); } }
+  for (const f of [renderTape, renderNow, renderMoney, renderDay, renderCalendar, renderStop, renderParts, renderSignal, renderBest, renderFpi, renderLog]) { try { f(); } catch (e) { console.error('[экран]', f.name, e); } }
 }
 const visible = () => $('#tab-morning').classList.contains('active');
 async function tick(force = false) {

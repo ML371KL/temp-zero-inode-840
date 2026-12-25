@@ -6,6 +6,9 @@ Description=Панель 840 · читатель книги бота, раз в 
 [Timer]
 OnCalendar=Mon..Fri *-*-* 09..16:*:40 America/New_York
 OnCalendar=Mon..Fri *-*-* 17,18,21:06:40 America/New_York
+# после расчёта строки об иностранных (panel840-fpi.timer)
+OnCalendar=Mon..Fri *-*-* 22:52:40 America/New_York
+OnCalendar=Tue..Sat *-*-* 06:52:40 America/New_York
 AccuracySec=1s
 Unit=panel840-botfeed.service
 

@@ -6,10 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "нужен root" >&2; exit 1; }
 if [ "${1:-}" = off ]; then
-  systemctl disable --now panel840-botfeed.timer panel840-push.path
+  systemctl disable --now panel840-botfeed.timer panel840-push.path panel840-fpi.timer
   echo "выключено; страница покажет «сводка бота не обновляется»"; exit 0
 fi
 python3 -I test_botfeed.py
+/opt/ib840/venv/bin/python -I -B test_fpi.py
 if [ ! -s /etc/panel840/auth ]; then
   IFS= read -r head || true
   case "$head" in "Authorization: Bearer "?*) ;; *) echo "на stdin нет заголовка с токеном" >&2; exit 1;; esac
@@ -19,11 +20,13 @@ if [ ! -s /etc/panel840/auth ]; then
   (umask 077; printf '%s\n' "$head" > /etc/panel840/auth)
 fi
 install -d -m 0755 /usr/local/lib/panel840
-install -m 0644 botfeed.py /usr/local/lib/panel840/botfeed.py
-install -m 0644 panel840-botfeed.service panel840-botfeed.timer panel840-push.service panel840-push.path /etc/systemd/system/
-systemd-analyze verify /etc/systemd/system/panel840-botfeed.service /etc/systemd/system/panel840-botfeed.timer /etc/systemd/system/panel840-push.service /etc/systemd/system/panel840-push.path
+install -m 0644 botfeed.py fpi.py /usr/local/lib/panel840/
+install -m 0644 panel840-botfeed.service panel840-botfeed.timer panel840-push.service panel840-push.path panel840-fpi.service panel840-fpi.timer /etc/systemd/system/
+systemd-analyze verify /etc/systemd/system/panel840-botfeed.service /etc/systemd/system/panel840-botfeed.timer /etc/systemd/system/panel840-push.service /etc/systemd/system/panel840-push.path /etc/systemd/system/panel840-fpi.service /etc/systemd/system/panel840-fpi.timer
 systemctl daemon-reload
-systemctl enable --now panel840-push.path panel840-botfeed.timer
+systemctl enable --now panel840-push.path panel840-botfeed.timer panel840-fpi.timer
+systemctl start panel840-fpi.service || echo "расчёт об иностранных не прошёл; сводка бота от него не зависит"
+journalctl -u panel840-fpi.service -n 4 --no-pager -o cat
 systemctl start panel840-botfeed.service
 journalctl -u panel840-botfeed.service -n 3 --no-pager -o cat
 sleep 5; echo "== отправка на страницу:"; journalctl -u panel840-push.service -n 4 --no-pager -o cat; systemctl is-active panel840-push.path
