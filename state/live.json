@@ -1,0 +1,223 @@
+{
+ "schema": 3,
+ "parserRev": 3,
+ "from": "2026-10-01",
+ "lastDay": "2026-12-24",
+ "updated": "2026-12-26",
+ "coverage": {
+  "2026-11-16": {
+   "indexed": 624,
+   "collected": 624,
+   "at": "2026-11-17T03:47:08Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-17": {
+   "indexed": 1047,
+   "collected": 1047,
+   "at": "2026-11-18T03:29:16Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-18": {
+   "indexed": 762,
+   "collected": 762,
+   "at": "2026-11-19T03:28:35Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-19": {
+   "indexed": 578,
+   "collected": 578,
+   "at": "2026-11-20T03:28:19Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-20": {
+   "indexed": 593,
+   "collected": 593,
+   "at": "2026-11-21T03:28:28Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-23": {
+   "indexed": 647,
+   "collected": 647,
+   "at": "2026-11-24T03:28:49Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-24": {
+   "indexed": 662,
+   "collected": 662,
+   "at": "2026-11-25T03:28:51Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-25": {
+   "indexed": 530,
+   "collected": 530,
+   "at": "2026-11-26T03:28:29Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-26": {
+   "status": "holiday",
+   "at": "2026-11-28T03:27:08Z"
+  },
+  "2026-11-27": {
+   "indexed": 250,
+   "collected": 250,
+   "at": "2026-11-28T03:27:43Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-11-30": {
+   "indexed": 564,
+   "collected": 564,
+   "at": "2026-12-01T03:28:36Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-01": {
+   "indexed": 490,
+   "collected": 490,
+   "at": "2026-12-02T03:28:41Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-02": {
+   "indexed": 870,
+   "collected": 870,
+   "at": "2026-12-03T03:09:40Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-03": {
+   "indexed": 1188,
+   "collected": 1188,
+   "at": "2026-12-04T03:30:36Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-04": {
+   "indexed": 526,
+   "collected": 526,
+   "at": "2026-12-05T03:28:56Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-07": {
+   "indexed": 580,
+   "collected": 580,
+   "src": "json",
+   "at": "2026-12-09T21:45:34Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-08": {
+   "indexed": 598,
+   "collected": 598,
+   "src": "json",
+   "at": "2026-12-09T21:44:10Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-09": {
+   "indexed": 585,
+   "collected": 585,
+   "src": "json",
+   "at": "2026-12-10T03:29:35Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-10": {
+   "indexed": 504,
+   "collected": 504,
+   "src": "json",
+   "at": "2026-12-11T03:29:19Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-11": {
+   "indexed": 717,
+   "collected": 717,
+   "src": "json",
+   "at": "2026-12-12T03:29:56Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-14": {
+   "indexed": 728,
+   "collected": 728,
+   "src": "json",
+   "at": "2026-12-15T03:30:36Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-15": {
+   "indexed": 731,
+   "collected": 731,
+   "src": "json",
+   "at": "2026-12-16T03:30:37Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-16": {
+   "indexed": 832,
+   "collected": 832,
+   "src": "json",
+   "at": "2026-12-17T03:30:42Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-17": {
+   "indexed": 1075,
+   "collected": 1075,
+   "src": "json",
+   "at": "2026-12-18T03:31:34Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-18": {
+   "indexed": 675,
+   "collected": 675,
+   "src": "json",
+   "at": "2026-12-19T03:30:52Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-21": {
+   "indexed": 674,
+   "collected": 674,
+   "src": "json",
+   "at": "2026-12-22T03:30:12Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-22": {
+   "indexed": 597,
+   "collected": 597,
+   "src": "json",
+   "at": "2026-12-23T03:30:00Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-23": {
+   "indexed": 445,
+   "collected": 445,
+   "src": "json",
+   "at": "2026-12-24T03:30:00Z",
+   "status": "complete",
+   "pending": 0
+  },
+  "2026-12-24": {
+   "status": "holiday",
+   "at": "2026-12-26T03:29:13Z"
+  },
+  "2026-12-25": {
+   "status": "not-published",
+   "at": "2026-12-26T16:01:24Z"
+  }
+ }
+}
