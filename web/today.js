@@ -379,7 +379,7 @@ $('#day-next').addEventListener('click', () => move(-1));
 $('#day-pick').addEventListener('change', e => { S.day = e.target.value; render(); });
 $('#tab-morning').addEventListener('click', e => { const d = e.target.closest('[data-day]')?.dataset.day; if (d) goDay(d); });
 
-// ---------- 04: по дням ----------
+// ---------- 05: по дням ----------
 function renderCalendar() {
   const el = $('#cal'); if (!S.feed) { el.closest('.panel').hidden = true; return; } el.closest('.panel').hidden = false;
   const lv = liveToday(now()), by = new Map(S.feed.days.map(d => [d.d, d.r])); if (lv) by.set(lv.d, lv.r);
@@ -396,7 +396,7 @@ function renderCalendar() {
   el.innerHTML = html;
 }
 
-// ---------- 05: запас до остановки ----------
+// ---------- 06: запас до остановки ----------
 function renderStop() {
   const t = S.feed ? totals(S.feed) : null, chk = S.split?.check ?? null, e = t?.edge?.n ? t.edge : chk?.n ? { n: chk.n, net: chk.net } : null, el = $('#stop');
   if (!e) { el.closest('.panel').hidden = true; return; } el.closest('.panel').hidden = false;
@@ -414,7 +414,7 @@ function renderStop() {
   $('#stop-p').innerHTML = stop === null ? '' : `${seg ? `<div class="seg24" role="img" aria-label="${e.n} из ${next[0]} сделок">${seg}</div>` : ''}<p>${next && !act ? `Первая проверка после ${next[0]} сделок, сейчас ${e.n}. ` : ''}Если средний перевес окажется ниже ${fmtPct(stop, 2)}, бот остановится сам.</p>`;
 }
 
-// ---------- 06: слагаемые ----------
+// ---------- 07: слагаемые ----------
 function renderParts() {
   const el = $('#parts'); if (!S.feed) { el.closest('.panel').hidden = true; return; } el.closest('.panel').hidden = false;
   const t = totals(S.feed), rows = [['Акции', t.stocks, `${plural(t.nMain, 'сделка', 'сделки', 'сделок')} из утреннего списка`], ['Хедж', t.hedge, 'шорт IWM на сумму покупок'], ['Контур B', t.b, `${plural(t.nB, 'покупка', 'покупки', 'покупок')} днём, по свежей форме`]], k = Math.max(...rows.map(r => Math.abs(r[1])), 1e-9), neg = rows.some(r => r[1] < 0);
@@ -480,7 +480,7 @@ function renderBest() {
 // ---------- 11: теневые варианты ----------
 const SHADOW = {
   'K8_f1/8': ['До 8 бумаг в день', 'по восьмой части капитала на каждую'], 'K3_f0.5': ['До половины капитала на бумагу', 'бумаг по-прежнему до трёх'], score3: ['Только скор от 3', 'бумаги со скором 2 пропускаются'],
-  old_order: ['Прежняя очередь', 'повторы не уступают место новым, качество не учитывается'], no_quality: ['Без правила качества', 'качество не меняет ни размер, ни очередь'],
+  old_order: ['Прежняя очередь', 'повторы не уступают место новым, качество не учитывается'], no_quality: ['Без правила качества', 'качество не меняет ни размер, ни очередь'], no_strong: ['Без мест для сильных', 'без лишних мест и добавки денег сильным сделкам'],
 };
 // Вывод и разброс — от 20 дней и 10 расхождений с планом: в первые дни разброс обманчиво узкий, в самый первый он — одна точка
 const shEnough = r => r.n >= 20 && r.nz >= 10;

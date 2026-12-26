@@ -66,7 +66,7 @@ export class PriceChart {
 
     // Сетка и оси — рецессивные
     ctx.strokeStyle = cssVar('--grid'); ctx.lineWidth = 1;
-    ctx.fillStyle = cssVar('--ink-3'); ctx.font = '12px Onest, system-ui, sans-serif';
+    ctx.fillStyle = cssVar('--ink-3'); ctx.font = '12px Geist, system-ui, sans-serif';
     const ticks = niceTicks(yMin, yMax, 5);
     for (const v of ticks) {
       const y = Y(v);
