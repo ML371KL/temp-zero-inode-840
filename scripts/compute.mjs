@@ -27,6 +27,7 @@ import { MORNING, BREADTH, HEALTH, buildDayFull, tradeResult, summarize, breadth
 import { listDayOf } from './lib/livecal.mjs';
 import { FPI, loadFpiRefs, fpiVerdict, tickersBeforeLaw, fpiStaleWarning } from './lib/fpi.mjs';
 import { buildIntradayRef } from './lib/intraday.mjs';
+import { MASSIVE } from './lib/massive.mjs';
 import { join } from 'node:path';
 import { mkdirSync, existsSync } from 'node:fs';
 
@@ -676,6 +677,13 @@ if (PLAN) {
       }
     }
   }
+  // Бумаги покупок прошлых дней подачи (papers, отбор тот же): день, который сборка добирает у Massive бенчмаркам и бумагам дня, нужен и им — иначе
+  // D0 их списка по SPY становится добранным днём, а у них самих его нет, и вчерашние строки уходят в «без цены» (scripts/lib/massive.mjs)
+  const papers = new Set();
+  if (listFor) for (const r of buys) {
+    if (r.fdate >= listFor || r.fdate < addDaysIso(listFor, -MASSIVE.papersDays) || !(r.val >= MORNING.minVal) || isNonCommon(r.sec)) continue;
+    for (const t of [r.T, ...classFetchTickers(r, ref, symRanges)]) papers.add(t);
+  }
   // Минимумы дня сделок из форм дня listFor, которых нет в слое reference/lows.csv.gz: ключ слоя — тикер ФОРМЫ и дата сделки (как у
   // scripts/lows.mjs и у гейта «скидка к рынку»), у строки другого класса того же эмитента — тикер строки (lowsTicker, Б1). Глубже года
   // назад не ходим — как lows.mjs.
@@ -697,7 +705,7 @@ if (PLAN) {
   }
   // opensPending: день listFor уже «прошёл» (его D+1 в хранилище открытий есть) и в нём есть бумаги без бара D0 — их открытия станут видны только после
   // докачки баров (второй проход плана). В боевой сборке день listFor ещё не прошёл, и второго прохода нет.
-  writeJson(PLAN, { listFor, d0, bars, opens, lows, fresh, opensPending: !!(morningDays[0]?.done && morningDays[0]?.unpriced?.length) });
+  writeJson(PLAN, { listFor, d0, bars, opens, lows, fresh, papers: [...papers], opensPending: !!(morningDays[0]?.done && morningDays[0]?.unpriced?.length) });
 }
 if (ONLY_MORNING) {
   console.log(`[compute] --only-morning: список за ${listFor}, бумаг от $10 млн ${morningDays[0]?.rows.length ?? 0}, без цены на D0 ${morningDays[0]?.unpriced?.length ?? 0}`);

@@ -31,6 +31,7 @@
 // вчерашних сделок к IWM и SPY в такую ночь нет, пока Yahoo не отдаст настоящий ряд, — как и без запасного бара.
 //
 // Справочник контура B (scripts/vps/intraday-ref.mjs) берёт бар последнего закрытого дня тем же первым слоем; Tiingo он не спрашивает.
+// Оба слоя закрывают один день; несколько пропущенных дней подряд и дыры внутри ряда — lib/massive.mjs, после них.
 import { readPriceCache, writePriceCache, turnover20 } from './prices.mjs';
 import { applyLows } from './bars.mjs';
 import { nyWall } from './nytime.mjs';
@@ -54,6 +55,9 @@ export const D0FILL = {
 
 // Бенчмарки без бара за день подачи day; биржа в этот день не торговала (Страстная пятница) — бара и не должно быть, список пуст
 export const benchLack = (dataDir, day) => (isMarketClosed(day) ? [] : OPENS_BENCH.filter(b => !(readPriceCache(dataDir, b) ?? []).some(x => x[0] === day)));
+
+// Могла ли бумага без бара D0 войти в список: цена и оборот по последнему бару копии — от порогов запасного бара; ряда нет — могла
+export const couldList = (dataDir, sym, p = D0FILL) => { const s = readPriceCache(dataDir, sym), i = (s?.length ?? 0) - 1; return i < 0 || (s[i][1] >= p.minPx1 && turnover20(s, i) >= p.minDv1); };
 
 // Тикер панели -> символ Tiingo: класс акций через дефис (BRK.B -> BRK-B), как и у Yahoo
 export const tiingoSymbol = t => String(t).trim().toUpperCase().replace(/\./g, '-');
@@ -95,7 +99,9 @@ export function fillD0FromQuotes(dataDir, got, syms, d0, prevDay, p = D0FILL) {
   for (const sym of new Set(syms ?? [])) {
     const res = got?.get(sym);
     const cached = readPriceCache(dataDir, sym);
-    const v = d0BarFromQuote(res?.quote, d0, cached, prevDay, res?.splits, p);
+    let v;
+    // невозможная котировка (время 1e300) роняет расчёт дня — она лишает бара только свою бумагу, а не всех (ревью #44, п. 3)
+    try { v = d0BarFromQuote(res?.quote, d0, cached, prevDay, res?.splits, p); } catch (e) { v = { why: `котировка не читается (${e.message})` }; }
     if (!v.bar) { out.rejected[sym] = v.why; continue; }
     writePriceCache(dataDir, sym, [...cached, v.bar]);
     out.filled.push(sym);
@@ -114,7 +120,8 @@ export function quoteVsBar(got, d0, tol = 0.005, p = D0FILL) {
   for (const [sym, res] of got ?? []) {
     const bar = res?.series?.find(x => x[0] === d0), q = res?.quote;
     if (!bar || !q || !close) continue;
-    const wall = nyWall(q.time * 1000);
+    let wall;
+    try { wall = nyWall(q.time * 1000); } catch { continue; }      // невозможное время: сверка — справочная, сборку не роняет
     if (wall.slice(0, 10) !== d0 || wall.slice(11, 16) < close) continue;
     out.total++;
     if (Math.abs(q.price / bar[1] - 1) > tol) out.off.push([sym, q.price, bar[1]]);
@@ -241,12 +248,13 @@ export function d0FillNote(r, asked) {
 
 // Минимум дня D0 из запасного источника — в слой lows (тот же вид, что у applyLows: «тикер, дата, минимум, минимум накануне»), только у
 // бумаг need — со сделкой в день D0 (у остальных гейт «скидка к рынку» на D0 не смотрит). lows — { тикер: [минимум D0, минимум D−1|null] }
-// из fillD0FromQuotes / fillD0FromTiingo. Номинальная шкала: сплита в D0 нет (проверено при взятии бара). -> число дописанных строк
-export function applyD0Lows(dataDir, d0, prevDay, lows, need) {
+// из fillD0FromQuotes / fillD0FromTiingo. Номинальная шкала: сплита в D0 нет (проверено при взятии бара); сплит после d0 (день из дыры внутри ряда,
+// lib/massive.mjs) учитывают splits — { тикер: [[дата, коэффициент]] } сверх известных копии данных. -> число дописанных строк
+export function applyD0Lows(dataDir, d0, prevDay, lows, need, splits = {}) {
   const got = new Map(), needs = {};
   for (const [sym, [lo, plo]] of Object.entries(lows ?? {})) {
     if (!need?.has(sym) || !(lo > 0)) continue;
-    got.set(sym, { lows: [...(plo > 0 ? [[prevDay, plo]] : []), [d0, lo]], splits: [] });
+    got.set(sym, { lows: [...(plo > 0 ? [[prevDay, plo]] : []), [d0, lo]], splits: splits[sym] ?? [] });
     needs[sym] = [d0];
   }
   return got.size ? applyLows(dataDir, got, needs) : 0;

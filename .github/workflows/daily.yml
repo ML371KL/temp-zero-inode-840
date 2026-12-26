@@ -85,9 +85,13 @@ jobs:
       # Инкрементально: прошлые кварталы в состоянии, перечитывается только текущий form.idx.
       # TIINGO_TOKEN — запасной источник бара D0 у SPY, IWM и бумаг последнего дня подачи, которым Yahoo отдал ряд без него (scripts/lib/d0fill.mjs);
       # тот же шаг делает ночная сборка сервера. Без секрета шаг цен работает как раньше.
+      # MASSIVE_LIST и MASSIVE_API_KEY — последний запасной источник, сводки рынка Massive (scripts/lib/massive.mjs): все пропущенные дни. Работает,
+      # только когда переменная репозитория MASSIVE_LIST равна 1 и секрет задан; включать вместе с сервером (docs/СБОРКА-НА-VPS.md).
       - name: Обновление цен
         env:
           TIINGO_TOKEN: ${{ secrets.TIINGO_TOKEN }}
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+          MASSIVE_LIST: ${{ vars.MASSIVE_LIST }}
         run: node scripts/prices.mjs --mode daily --time-budget-min 55
 
       # Делистнутые бумаги: Yahoo их не отдаёт, поэтому выжившесть закрывается только
