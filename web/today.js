@@ -159,6 +159,7 @@ function headline(ms) {
     const parts = ex.map(r => `${r.t} ${fmtPct(r.ex, 2)}`).join(', ');
     if (s.phase === 'open') {
       const state = `Торги идут, до закрытия ${span(s.closeAt - ms)}`;
+      if (!S.feed && store.get(PASS_KEY) === FREE) return { state, title: 'Покупки бота — по паролю', sub: 'Список и цены ниже обновляются.' };
       if (!b || b.phase === 'wait') return { state, title: 'Ждём покупок бота', sub: S.feedOld || !S.feed ? 'Данные бота сейчас недоступны, список и цены ниже обновляются.' : 'Бумаги появятся через минуту-две после открытия.' };
       if (!b.rows.length) return { state, title: 'Сегодня бот без позиций', sub: 'По утреннему списку покупок не было.' + hold };
       return { state, title: b.rows.length === 1 ? `Бот держит ${b.rows[0].t}` : `Бот держит ${plural(b.rows.length, 'бумагу', 'бумаги', 'бумаг')}`,
