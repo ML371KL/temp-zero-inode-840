@@ -231,13 +231,15 @@ export async function reconcileStage(opts, day, { fetchIndex = fetchDayIndex } =
 }
 // Индекса нет: весь список из ленты; пометка source: feed идёт в morning.json. Лента видела день целиком (feedDay) — формы дня разобраны: покрытие
 // complete и lastDay, по ним справочник контура B берёт день из этой копии. Нет — покрытие «индекс не вышел», контур B назавтра молчит.
-export function feedFallback(opts, day) {
+// То же, если в прошлых днях без индекса (gaps) лента видела не всё: lastDay перешагнул бы известную дыру.
+export function feedFallback(opts, day, gaps = []) {
   const feed = loadFeed(opts.feedDir, day);
   const accs = [...feed.forms.values()].filter(f => f.filed === day).map(f => f.acc);
   const shard = readShard(opts);
   const merged = mergeFeedRows(shard, feed.forms, accs);
   writeJsonGz(dataShard(opts), shard);
-  const r = reconcile(feed, new Set(), day), { why } = feedDay(opts.feedDir, day, PARSER_REV);
+  const r = reconcile(feed, new Set(), day), hole = gaps.find(g => g.why);
+  const why = feedDay(opts.feedDir, day, PARSER_REV).why ?? (hole ? `дыра в прошлых днях — ${hole.day}: ${hole.why}` : null);
   const info = { ...(why ? { why } : {}), seen: r.seen, parsed: r.parsed, indexed: 0, extra: r.parsed, extraAcc: [], missing: 0, unparsed: r.unparsed.length, merged, from: FEED.from, source: 'feed', at: new Date().toISOString() };
   writeFeedState(opts, day, info);
   const lp = join(opts.data, 'state', 'live.json'), live = readJson(lp, {});
@@ -492,7 +494,7 @@ export async function attempt(opts, day, ctx) {
     try { ctx.gaps = feedFillGaps(opts, day); }
     catch (e) { ctx.gaps = [{ day: 'прошлые дни', why: e.message }]; log('добор прошлых дней из ленты не удался:', e.message); }
     try {
-      const info = ctx.source === 'feed' ? feedFallback(opts, day) : await reconcileStage(opts, day);
+      const info = ctx.source === 'feed' ? feedFallback(opts, day, ctx.gaps) : await reconcileStage(opts, day);
       if (info) ctx.feedInfo = info;
     } catch (e) { log('лента на весь день: сверка не удалась (не критично):', e.message); }
     if (ctx.gaps.length) writeFeedState(opts, day, { ...ctx.feedInfo, gaps: ctx.gaps });      // в morning.json — coverage.feed.gaps

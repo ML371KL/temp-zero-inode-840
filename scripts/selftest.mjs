@@ -5612,7 +5612,7 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const t0 = nyToMs(`${d}T06:30`), n = Math.max(16, forms.length);
     const list = [...forms, ...Array.from({ length: n - forms.length }, (_, i) => ({ acc: `${d}-F${i}` }))];
     return [{ k: 'run', start: feedIso(d, from) },
-      ...list.flatMap((f, i) => { const t = new Date(t0 + i * 15.4 * 3600e3 / n).toISOString();
+      ...list.flatMap((f, i) => { const t = new Date(t0 + i * 15.4 * 3600e3 / (n - 1)).toISOString();
         return [{ k: 'seen', acc: f.acc, cik: 1, ciks: [1, 2], form: '4', filed: d, t }, { k: 'form', acc: f.acc, filed: d, w: t, rev: PARSER_REV, end: true, trades: f.trades ?? [], amend: f.amend ?? [] }]; }),
       { k: 'stat', t: feedIso(d, '21:55'), polls: 100, errors: 3, gaps: 0, dropped: 0 }, { k: 'stat', t: feedIso(d, until), polls: 106, errors: 3, gaps: 0, dropped: 0, end: true }];
   };
@@ -5654,9 +5654,14 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     const burst = (n, gap = 0) => j => { j.splice(-2, 0, ...Array.from({ length: n }, (_, i) => [seenAt('21:54', 'P' + i, 5, i * 2 + (i >= n / 2 ? gap : 0)), formOf('P' + i)]).flat()); };
     assert.equal(FEED_DAY.pageMax, 80);
     assert.equal(why(burst(15)), null); assert.match(why(burst(16)), /страница ленты/); assert.equal(why(burst(18, 400)), null);
+    // после длинных выходных первый такт приносит подачи прошлого рабочего дня (28.12.2026 — 148 за 23.12): к этому дню они не относятся
+    assert.equal(why(j => { j.splice(1, 0, ...Array.from({ length: 50 }, (_, i) => [{ ...seenAt('06:00', 'O' + i, 2), filed: '2026-12-24' }, { ...formOf('O' + i), filed: '2026-12-24' }]).flat()); }), null);
     // тишина: в начале, в середине, в конце
     const cut = (a, b) => j => j.filter(x => !(x.k === 'seen' || x.k === 'form') || (x.t ?? x.w) < feedIso(D, a) || (x.t ?? x.w) > feedIso(D, b));
     assert.match(why(cut('06:00', '08:10')), /мин без новых подач/); assert.match(why(cut('12:00', '14:10')), /мин без новых подач/); assert.match(why(cut('19:50', '22:00')), /мин без новых подач/);
+    // в конце дня порог строже: застывшую к вечеру ленту догонять уже некому
+    const lastAt = hm => j => j.map(x => (x.acc === `${D}-F14` ? { ...x, t: feedIso(D, hm) } : x));
+    assert.equal(why(lastAt('21:30')), null); assert.equal(why(lastAt('21:29')), '31 мин без новых подач перед концом дня');
     // ни одной подачи при исправном сборщике: SEC закрыта
     assert.equal(why(j => j.filter(x => x.k !== 'seen' && x.k !== 'form')), null); assert.equal(feedDay(dir, D, PARSER_REV).forms.size, 0);
     rmSync(dir, { recursive: true, force: true });
@@ -5683,6 +5688,11 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
       assert.equal(info.why, whole ? undefined : 'сборщик не доработал до 22:00');
       assert.deepEqual(o.accs(), ['A-1', 'B-1']);
     }
+    // прошлый день без индекса — с дырой: сегодняшний не закрывается, как бы хорошо лента его ни видела; дыры нет — закрывается
+    const o = gapData(work, { lastDay: '2026-12-24', coverage: {} }); putFeed(o.feedDir, D, wholeDay(D));
+    assert.equal(mb.feedFallback(o, D, [{ day: '2026-12-28', why: 'в ленте разрыв' }]).why, 'дыра в прошлых днях — 2026-12-28: в ленте разрыв');
+    assert.deepEqual([o.live().lastDay, o.live().coverage[D].status], ['2026-12-24', 'not-published']);
+    assert.equal(mb.feedFallback(o, D, [{ day: '2026-12-28', why: null }]).why, undefined); assert.equal(o.live().lastDay, D);
     rmSync(work, { recursive: true, force: true });
   });
 
@@ -5760,6 +5770,19 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     assert.equal(broken.code, 1, 'сбой добора — не молча'); assert.equal(broken.puts.length, 1, 'список всё равно доставлен'); assert.match(broken.puts[0].coverage.feed.gaps[0].why, /EISDIR/);
   });
 
+  await okAsync('сборка на VPS: индексов нет за два дня подряд, прошлый лента видела не целиком — сегодняшний не закрыт, список по ленте доставлен', async () => {
+    const G = prevSec(recentF);
+    const r = await feedNight('.selftest-gap-two', (req, res) => { res.writeHead(403, { 'Content-Type': 'application/xml' }); res.end('<Error><Code>AccessDenied</Code></Error>'); }, async (args, env) => {
+      const val = n => args[args.indexOf(n) + 1], data = val('--data'), feedDir = val('--feed-dir'), l1 = readFileSync(feedFile(feedDir, recentF), 'utf8').trim().split('\n').map(x => JSON.parse(x));
+      writeJson(join(data, 'state', 'live.json'), { lastDay: prevSec(G), coverage: { [prevSec(G)]: doneCov } });
+      putFeed(feedDir, recentF, wholeDay(recentF, [{ acc: 'L1', trades: l1[1].trades }]));
+      return morningMain(args, env);
+    });
+    assert.equal(r.code, 1); assert.equal(r.puts.length, 1);
+    const c = r.puts[0].coverage;
+    assert.deepEqual([r.puts[0].source, c.status, c.feed.why, c.feed.gaps.map(x => x.day)], ['feed', 'not-published', `дыра в прошлых днях — ${G}: сборщик не работал`, [G]]);
+  });
+
   await okAsync('контур B: день без индекса SEC — формы из ленты; сам нужный день лента видела не целиком — справочник не годен', async () => {
     const ir2 = await import('./vps/intraday-ref.mjs');
     const work = join(ROOT, '.selftest-gapref'), need = '2026-12-31', forDay = '2027-01-04';
@@ -5771,6 +5794,11 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     assert.equal(ir2.gapForms(o, need, forDay, '2027-01-03'), '2027-01-03'); assert.deepEqual(o.accs(), ['A-1', 'R-1']); assert.equal(o.live().lastDay, '2027-01-03');
     o = mk(false);
     assert.equal(ir2.gapForms(o, need, forDay, '2027-01-03'), '2026-12-30'); assert.equal(o.live().lastDay, '2026-12-30', 'по lastDay справочник пишет formsThrough — процесс сигналов выключит день');
+    o = mk(true); rmSync(feedFile(o.feedDir, need)); mkdirSync(feedFile(o.feedDir, need));
+    assert.equal(ir2.gapForms(o, need, forDay, '2027-01-03'), '2026-12-30', 'журнал есть, но не читается'); assert.equal(o.live().lastDay, '2026-12-30');
+    // нужный день лента видела целиком, а прошлый день без индекса — нет: через дыру справочник не годится
+    o = mk(true, { lastDay: '2027-01-03', coverage: { '2026-12-29': doneCov, '2026-12-30': holeCov, [need]: holeCov } });
+    assert.equal(ir2.gapForms(o, need, forDay, '2027-01-03'), '2026-12-30');
     o = mk(true, { lastDay: '2026-12-30', coverage: { '2026-12-30': doneCov } });
     assert.equal(ir2.gapForms(o, need, forDay, '2026-12-30'), '2026-12-30'); assert.deepEqual(o.accs(), ['A-1'], 'нужный день не разобран — решает freshForms, как раньше');
     // более ранний день не целый — справочник остаётся годным, как и до правки, но формы, что есть, в нём

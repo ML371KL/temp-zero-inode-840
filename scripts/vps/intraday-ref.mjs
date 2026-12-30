@@ -216,16 +216,18 @@ export function freshForms(opts, need) {
   }
   return last;
 }
-// Дни без индекса SEC, которых в ветке data нет («праздник» с ошибкой), — из журнала ленты, как у списка. Сам день need лента видела не целиком —
-// формы считаются разобранными до него: день сигнала выключится (stale_forms), как и в ночь без индекса. Возвращает день, как freshForms.
+// Дни без индекса SEC, которых в ветке data нет («праздник» с ошибкой), — из журнала ленты, как у списка. Индекса нет и за сам день
+// need, а его или прошлый день без индекса лента видела не целиком, либо добор не удался (журнал не читается) — формы считаются разобранными до
+// need: день сигнала выключится (stale_forms), как и в ночь без индекса. Возвращает день, как freshForms.
 export function gapForms(opts, need, forDay, last) {
   if (!(last >= need)) return last;
   try {
-    if (!feedFillGaps(opts, forDay, log).some(g => g.day === need && g.why)) return last;
-    const lp = join(opts.data, 'state', 'live.json'), back = addDaysIso(need, -1);
-    writeJson(lp, { ...readJson(lp, {}), lastDay: back }, true);
-    return back;
-  } catch (e) { log(`добор прошлых дней из ленты не удался: ${e.message}`); return last; }
+    const gaps = feedFillGaps(opts, forDay, log);
+    if (!gaps.some(g => g.day === need) || !gaps.some(g => g.why)) return last;
+  } catch (e) { log(`ВНИМАНИЕ: добор прошлых дней из ленты не удался: ${e.message}`); }     // обычной ночью журналы не читаются: сбой — значит, дыра есть
+  const lp = join(opts.data, 'state', 'live.json'), back = addDaysIso(need, -1);
+  writeJson(lp, { ...readJson(lp, {}), lastDay: back }, true);
+  return back;
 }
 // Рано собирать: формы, которые обязан нести справочник на день сигнала (по prevSecDay — последний рабочий день SEC перед ним), ещё
 // не полны — их день не наступил или его индекс не вышел. Так бывает только накануне Страстной пятницы (биржа закрыта, SEC работает):

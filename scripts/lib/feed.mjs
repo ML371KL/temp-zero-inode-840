@@ -105,8 +105,10 @@ export function reconcile(feed, indexAccs, day) {
 //   startBy  — первый запуск дня не позже (обычно 06:00:00–06:00:01; EDGAR принимает подачи с 06:00);
 //   pageMax  — столько записей дня за один приём страницы (в странице 100, обычно до 58) — почти вся страница новая: лента молчала, и
 //              если следующая страница не ответила, подачи с неё потеряны без отметки «разрыв» (считаются CIK записей seen);
-//   quietMin — столько минут без новых подач (обычно до 74): SEC могла отвечать пустой или застывшей лентой без единой ошибки.
-export const FEED_DAY = { startBy: '06:10', pageMax: 80, quietMin: 120 };
+//   quietMin — столько минут без новых подач (обычно до 74): SEC могла отвечать пустой или застывшей лентой без единой ошибки;
+//   tailMin  — то же от последней подачи до 22:00 (обычно до 12, в день после Дня благодарения — 26): среди дня сборщик ленту догоняет, в конце —
+//              уже нет, и вечерние подачи потеряны.
+export const FEED_DAY = { startBy: '06:10', pageMax: 80, quietMin: 120, tailMin: 30 };
 // -> { forms: Map разобранных подач дня, unparsed, why }; why — null (день целый) или причина. Подачи дня ищутся и в журналах после него,
 // по upTo: замеченная последним тактом качается следующим утром. Перезапуск среди дня целости не мешает: сборщик догоняет ленту по страницам, а
 // выпавшая из очереди подача (stat.dropped) видна в unparsed. День без единой подачи при исправном сборщике — why null и пустой forms: SEC закрыта.
@@ -125,7 +127,8 @@ export function feedDay(dir, day, rev, upTo = day, p = FEED_DAY) {
     page = (t - last > 200 ? 0 : page) + (s.ciks?.length ?? 1);        // записи одной страницы пишутся подряд, страницы — не чаще 400 мс
     pageMax = Math.max(pageMax, page); quiet = Math.max(quiet, t - last); last = t;
   }
-  quiet = Math.max(quiet, at(FEED.until) - last) / 60e3;
+  const tail = (at(FEED.until) - last) / 60e3;
+  quiet /= 60e3;
   const why = !run ? 'сборщик не работал'
     : !(Date.parse(own.runs[0].start) <= at(p.startBy)) ? `сборщик начал позже ${p.startBy}`
     : !(end?.end && Date.parse(end.t) >= at(FEED.until)) ? `сборщик не доработал до ${FEED.until}`
@@ -135,6 +138,7 @@ export function feedDay(dir, day, rev, upTo = day, p = FEED_DAY) {
     : [...forms.values()].some(f => !feedFormUsable(f, day, rev)) ? 'подачи разобраны другой ревизией разбора'
     : pageMax >= p.pageMax ? 'страница ленты пришла почти целиком новой'
     : seen.length && !(quiet <= p.quietMin) ? `${Math.round(quiet)} мин без новых подач`
+    : seen.length && !(tail <= p.tailMin) ? `${Math.round(tail)} мин без новых подач перед концом дня`
     : null;
   return { forms, unparsed, why };
 }
