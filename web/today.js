@@ -61,6 +61,7 @@ const loadList = () => once('list', async () => {
   const best = got.sort((a, b) => (b.listFor ?? '').localeCompare(a.listFor ?? '') || (b.builtAt ?? '').localeCompare(a.builtAt ?? ''))[0];
   const newer = !S.morning || (best.listFor ?? '') > (S.morning.listFor ?? '');
   S.morning = best; S.listAt = now();
+  dispatchEvent(new CustomEvent('ir-list', { detail: { listFor: best.listFor, source: best.source } }));      // плашке о пропущенных днях (app.js)
   try { S.split = pickBotSplit(got, now()); } catch { S.split = null; }
   // вышел новый список — открытая вкладка сама переходит на него, как если бы её только что открыли
   if (newer) S.day = null;

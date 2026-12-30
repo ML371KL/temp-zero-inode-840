@@ -1,5 +1,5 @@
-// Счёт пропущенных дней для плашки «Данные EDGAR устарели» (web/app.js, checkStale). Чистая функция без DOM и сети:
-// её проверяет самотест (scripts/selftest.mjs) без браузера.
+// Плашка о пропущенных днях EDGAR (web/app.js, checkStale): счёт дней и текст. Чистые функции без DOM и сети: счёт проверяет
+// scripts/selftest.mjs, причину и текст — scripts/pagetest.mjs.
 //
 // Индекс EDGAR за день D выходит около 22:00 по Нью-Йорку дня D. Его разбирают ночная сборка на VPS (22:03 ET, повтор
 // до 23:30 ET), прогон GitHub около 03:25 UTC и запасной прогон по расписанию (cron 03:40 UTC вт–сб, на деле около
@@ -12,6 +12,7 @@
 // До 11.2026 счёт шёл по будням между liveLastDay и датой UTC без праздников, с порогом в два дня: вечером после
 // буднего праздника SEC плашка загоралась при исправной сборке (12.11.2026, после Дня ветеранов).
 import { isSecClosed } from './calendar.js';
+import { fmtDateLong } from './fmt.js';
 
 export const DEADLINE_NY_HOUR = 9;   // срок дня D — 09:00 по Нью-Йорку дня D+1
 
@@ -42,4 +43,29 @@ export const STALE_MIN_MISSED = 1;
 export function staleState(lastDay, nowMs) {
   const missed = missedSecDays(lastDay, nowMs);
   return { missed, show: missed >= STALE_MIN_MISSED };
+}
+
+// ---------- причина и текст ----------
+// SEC не выложила индекс или не отработала наша сборка — видно из meta.liveCoverage: сборщик пишет туда ответ SEC по дню и время
+// проверки. Вина SEC — только чистый ответ «индекса нет» (not-published без error: с error индекс не скачался), полученный после
+// 22:00 по Нью-Йорку того дня, когда индексу пора выйти, и не давнее 26 часов: в выходные сборка одна в сутки. Иначе — «не получили».
+const SEC_HOUR = 22, CHECK_MAX_MS = 26 * 36e5;
+const ny = ms => { const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(ms)).map(x => [x.type, x.value])); return { day: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour}:${p.minute}`, h: Number(p.hour) }; };
+const when = ms => { const t = ny(ms); return `${fmtDateLong(t.day)} в ${t.hm} по Нью-Йорку`; };
+
+// list — утренний список, показанный на странице: listFor и source ('index' — по индексу SEC, 'feed' — по ленте подач).
+// kind: 'sec' — ждать, 'build' — не получили сами (под текстом страница ставит ссылку на журнал сборок)
+export function staleNote(meta, nowMs, list = null) {
+  const last = meta?.liveLastDay, { missed, show } = staleState(last, nowMs);
+  if (!show) return null;
+  let day = addDays(last, 1); while (secClosed(day)) day = addDays(day, 1);      // первый пропущенный день
+  const c = meta.liveCoverage?.[day], at = Date.parse(c?.at ?? ''), t = Number.isFinite(at) ? ny(at) : null;
+  const sec = c?.status === 'not-published' && !c.error && !!t && (t.day > day || (t.day === day && t.h >= SEC_HOUR)) && nowMs - at <= CHECK_MAX_MS;
+  const listDay = String(list?.listFor ?? ''), has = /^\d{4}-\d{2}-\d{2}$/.test(listDay) && listDay >= day;
+  const bot = has ? ` Утренний список для бота за ${fmtDateLong(listDay)} уже есть${list.source === 'feed' ? ', он собран по ленте SEC' : ''}.` : '';
+  if (sec && has && list.source === 'index')                                    // сервер спросил SEC позже и индекс получил
+    return { kind: 'sec', text: `SEC выложила перечень подач за ${fmtDateLong(listDay)} с опозданием. Данные добавятся со следующей сборкой, делать ничего не нужно.${bot}` };
+  if (sec) return { kind: 'sec', text: `${missed > 1 ? `SEC не выкладывает перечень подач с ${fmtDateLong(day)}` : `SEC ещё не выложила перечень подач за ${fmtDateLong(day)}`}: проверили ${when(at)}. Данные добавятся сами, когда он выйдет, делать ничего не нужно.${bot}` };
+  const built = Date.parse(meta.built ?? '');
+  return { kind: 'build', text: `Страница не получила данные SEC ${missed > 1 ? 'с' : 'за'} ${fmtDateLong(day)}.${Number.isFinite(built) ? ` Последняя сборка — ${when(built)}.` : ''}${bot} Следующая сборка попробует снова. Если завтра надпись останется, обновление нужно чинить:` };
 }

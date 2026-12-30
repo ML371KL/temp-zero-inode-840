@@ -1,7 +1,7 @@
 // Инсайдерский радар — логика интерфейса. ES-модуль, без зависимостей.
 import { PriceChart } from './charts.js';
 import { esc, trunc, cls, fmtPrice, fmtInt, fmtMoney, fmtPct, fmtNum, fmtDate } from './fmt.js';
-import { staleState } from './stale.js';
+import { staleNote } from './stale.js';
 import { openToday } from './today.js';
 
 const $ = s => document.querySelector(s);
@@ -96,21 +96,21 @@ addEventListener('hashchange', route);
   route();
 })();
 
-// Баннер устаревания рисуется на клиенте намеренно: если сломался сборочный цикл,
+// Плашка о пропущенных днях рисуется на клиенте намеренно: если сломался сборочный цикл,
 // он же и не сможет сообщить о своей поломке — а страница покажет это при любом сбое.
-// Пропущенный день — рабочий день SEC после liveLastDay, чей срок (09:00 по Нью-Йорку следующего дня)
-// уже прошёл; баннер — с одного такого дня. Счёт — web/stale.js, его проверяет самотест.
-function checkStale() {
-  const last = state.meta?.liveLastDay;
-  const { missed, show } = staleState(last, Date.now());
-  if (!show) return;
-  const bar = document.createElement('div');
-  bar.className = 'stale-bar';
-  bar.innerHTML = `⚠ Данные EDGAR устарели: последний обработанный день — <b>${esc(last)}</b> ` +
-    `(пропущено рабочих дней: ${missed}). Обновление не отработало — проверьте ` +
-    `<a href="https://github.com/ML371KL/temp-zero-inode-840/actions" target="_blank" rel="noopener">журнал сборок</a>.`;
-  document.body.prepend(bar);
+// Счёт дней, причина и текст — web/stale.js. Момент — открытие страницы: meta.json потом не перечитывается,
+// и давно открытая вкладка не должна объявить сбой сама. Список приходит позже и меняет только текст.
+const openedAt = Date.now();
+function checkStale(list = null) {
+  const note = staleNote(state.meta, openedAt, list);
+  if (!note) return;
+  let bar = $('.stale-bar');
+  if (!bar) { bar = document.createElement('div'); document.body.prepend(bar); }
+  bar.className = `stale-bar ${note.kind}`;
+  bar.innerHTML = note.kind === 'sec' ? esc(note.text)
+    : `⚠ ${esc(note.text)} <a href="https://github.com/ML371KL/temp-zero-inode-840/actions" target="_blank" rel="noopener">журнал сборок</a>.`;
 }
+addEventListener('ir-list', e => checkStale(e.detail));
 
 // ---------- Общие компоненты ----------
 // Сортировка по трём состояниям: убывание → возрастание → исходный порядок.
