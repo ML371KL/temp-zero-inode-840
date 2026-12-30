@@ -2311,7 +2311,7 @@ ok('календарь биржи: следующий торговый день 
   assert.equal(buildCalendar.nextMarketDay, nextMarketDay, 'сборка и страница — один модуль');
 });
 
-// ---------- плашка «Данные EDGAR устарели» (web/stale.js) ----------
+// ---------- плашка о пропущенных днях SEC (web/stale.js) ----------
 // Момент — UTC; срок дня D — 09:00 по Нью-Йорку дня D+1 (14:00 UTC зимой, 13:00 UTC летом). Пара [момент, пропущено]:
 // плашка видна с одного пропущенного дня.
 const Z = s => Date.parse(s + 'Z');
@@ -2447,8 +2447,12 @@ ok('плашка EDGAR: календарь страницы — тот же мо
     }
   }
   const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
-  assert.match(app, /staleState\(last, Date\.now\(\)\)/, 'плашка в web/app.js считает не через web/stale.js');
-  assert.match(app, /пропущено рабочих дней: \$\{missed\}/);
+  assert.match(app, /const openedAt = Date\.now\(\);/); assert.match(app, /const note = staleNote\(state\.meta, openedAt, list\);/, 'плашка в web/app.js считает не через web/stale.js');
+  assert.match(app, /let bar = \$\('\.stale-bar'\);\n\s*if \(!bar\) \{[^\n]*prepend\(bar\)/, 'плашка рисуется и не двоится');
+  assert.equal(app.match(/note\.text/g).length, app.match(/esc\(note\.text\)/g).length, 'текст плашки — только через esc');
+  assert.match(app, /addEventListener\('ir-list', e => checkStale\(e\.detail\)\)/);
+  assert.match(app, /\n  checkStale\(\);\n  route\(\);/, 'плашка считается при загрузке, до списка');
+  assert.match(readFileSync(join(ROOT, 'web', 'today.js'), 'utf8'), /dispatchEvent\(new CustomEvent\('ir-list', \{ detail: \{ listFor: best\.listFor, source: best\.source \} \}\)\);/);
 });
 ok('сборка на VPS: D0 списка обязан быть днём подачи, если биржа торговала; без бара SPY за D — повтор, на последней попытке идём с предупреждением', () => {
   assert.deepEqual(d0Verdict({ d0: '2026-11-04' }, '2026-11-04'), { ok: true });

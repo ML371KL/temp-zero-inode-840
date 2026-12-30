@@ -45,6 +45,7 @@ html[data-theme="light"] .fx{background:radial-gradient(circle at 76% 260px,rgba
 .meta{margin-left:auto;display:flex;align-items:center;gap:24px;color:var(--soft);font:12px/1 var(--m);letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}.clock{color:var(--accent-ink);min-width:112px;text-align:right}
 .toggle{width:46px;height:28px;border:1px solid var(--line);background:none;border-radius:99px;padding:0 5px;display:flex;align-items:center}.toggle:hover{border-color:var(--accent)}.toggle i{width:14px;height:14px;border-radius:50%;background:var(--cyan);box-shadow:0 0 calc(9px*var(--glow)) var(--cyan);transition:transform .3s cubic-bezier(.2,.8,.2,1)}html[data-theme="light"] .toggle i{transform:translateX(20px);background:var(--orange)}
 .stale-bar{background:color-mix(in srgb,var(--dn) 22%,var(--deep));border-bottom:1px solid var(--dn);padding:11px 24px;font-size:14px;text-align:center}
+.stale-bar.sec{background:var(--deep);border-bottom-color:var(--line);color:var(--soft)}
 .tab-panel{display:none}.tab-panel.active{display:block}
 
 /* ---------- ленты чисел ---------- */
