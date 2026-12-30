@@ -313,7 +313,9 @@ export async function pageTests(ok, okAsync) {
     let n = clean(say(np)); assert.equal(n.kind, 'sec');
     assert.equal(n.text, 'SEC ещё не выложила перечень подач за 29 декабря: проверили 30 декабря в 06:19 по Нью-Йорку. Данные добавятся сами, когда он выйдет, делать ничего не нужно.');
     // список на сервере: по ленте, по индексу (SEC опоздала, но выложила), прежний
-    n = clean(say(np, undefined, { listFor: '2026-12-29', source: 'feed' })); assert.equal(n.kind, 'sec'); assert.ok(n.text.endsWith(' Утренний список для бота за 29 декабря уже есть, он собран по ленте SEC.'), n.text);
+    n = clean(say(np, undefined, { listFor: '2026-12-29', source: 'feed' })); assert.equal(n.kind, 'sec'); assert.match(n.text, /^SEC ещё не выложила .* делать ничего не нужно\. Утренний список для бота за 29 декабря уже есть\.$/);
+    // у сервера уже список за следующий день: опоздавшим остаётся 29-е
+    for (const source of ['index', 'feed']) assert.match(clean(say(np, '2026-12-31T03:15:00Z', { listFor: '2026-12-30', source })).text, /^SEC ещё не выложила перечень подач за 29 декабря: .* за 30 декабря уже есть\.$/);
     n = clean(say(np, undefined, { listFor: '2026-12-29', source: 'index' })); assert.equal(n.kind, 'sec'); assert.match(n.text, /^SEC выложила перечень подач за 29 декабря с опозданием\./);
     for (const l of [{ listFor: '2026-12-28', source: 'index' }, { listFor: null }, { listFor: '<b>' }, {}]) assert.ok(!/список/.test(say(np, undefined, l).text));
     // до срока и после выхода индекса плашки нет
@@ -326,10 +328,14 @@ export async function pageTests(ok, okAsync) {
       [day('x'), 'нет времени'], [{ '2026-12-29': { status: 'partial', at: '2026-12-30T11:19:38Z' } }, 'другой ответ'], [null, 'нет покрытия']]) assert.equal(say(c).kind, 'build', why);
     assert.equal(say(np, '2026-12-31T13:19:00Z').kind, 'sec'); assert.equal(say(np, '2026-12-31T13:20:00Z').kind, 'build', 'проверка старше 26 часов: сборка встала');
     n = clean(say({}, undefined, { listFor: '2026-12-29', source: 'index' }));
-    assert.equal(n.text, 'Страница не получила данные SEC за 29 декабря. Последняя сборка — 30 декабря в 06:33 по Нью-Йорку. Утренний список для бота за 29 декабря уже есть. Следующая сборка попробует снова. Если завтра надпись останется, обновление нужно чинить:');
+    assert.equal(n.text, 'Страница не получила данные SEC за 29 декабря. Последняя сборка — 30 декабря в 06:33 по Нью-Йорку. Утренний список для бота за 29 декабря уже есть. Следующая сборка попробует снова. Если завтра после обновления страницы надпись останется, нужно разобраться:');
     assert.ok(!/Последняя сборка/.test(say({}, undefined, null, { built: 'x' }).text));
-    // несколько дней подряд; первый пропущенный день ищется через праздник и выходные
-    n = clean(say(day('2026-12-31T11:19:00Z'), '2026-12-31T15:00:00Z')); assert.match(n.text, /^SEC не выкладывает перечень подач с 29 декабря: проверили 31 декабря/);
+    // два дня подряд — уже не «ждать»: встали сборки после дневной проверки; SEC сменила адрес, и день закрыт без индекса (07–08.12.2026)
+    n = clean(say(day('2026-12-30T16:05:00Z'), '2026-12-31T15:00:00Z')); assert.equal(n.kind, 'build'); assert.match(n.text, /^Страница не получила данные SEC с 29 декабря\. .* Само не прошло, нужно разобраться:$/);
+    const hole = (x, l = '2026-12-29') => ({ liveLastDay: l, liveCoverage: { '2026-12-23': { status: 'complete' }, '2026-12-24': { status: 'holiday' }, '2026-12-28': { status: 'holiday', ...x }, '2026-12-29': { status: 'holiday', ...x }, '2026-12-30': { status: 'not-published', at: '2026-12-31T11:19:00Z' } } });
+    n = clean(staleNote(hole({ error: 'индекса нет, а SEC по календарю работала' }), at('2026-12-31T15:00:00Z'))); assert.equal(n.kind, 'build'); assert.match(n.text, /^Страница не получила данные SEC с 28 декабря\. Само не прошло/);
+    n = clean(staleNote(hole({}), at('2026-12-31T15:00:00Z'))); assert.equal(n.kind, 'sec', 'закрытие SEC без ошибки — не сбой'); assert.match(n.text, /за 30 декабря/);
+    // первый пропущенный день ищется через праздник и выходные
     n = clean(staleNote({ liveLastDay: '2026-12-31', liveCoverage: { '2027-01-04': { status: 'not-published', at: '2027-01-05T11:19:00Z' } } }, at('2027-01-05T14:30:00Z'))); assert.equal(n.kind, 'sec'); assert.match(n.text, /за 4 января/);
   });
   ok('выпуск страницы: одна метка у всех файлов, все модули в карте, в web/ нет папок', () => {
