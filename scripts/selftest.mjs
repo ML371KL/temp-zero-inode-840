@@ -6,7 +6,7 @@ import { rmSync, mkdirSync, readFileSync, writeFileSync, readdirSync, cpSync, ex
 import { createServer } from 'node:http';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { secDate, parseTsv, addDaysIso, isoToday, readJson, writeJson, writeJsonGz, readJsonGz, isIsoDate } from './lib/util.mjs';
+import { secDate, parseTsv, addDaysIso, isoToday, readJson, writeJson, writeJsonGz, readJsonGz, isIsoDate, politeFetch } from './lib/util.mjs';
 import { zipCreate, zipExtract } from './lib/zip.mjs';
 import { normalizeQuarterZip, relFlags, parseFormIdx, parseForm4Txt, acceptedAt, SHARD_VERSION, parseTickerRef } from './lib/edgar.mjs';
 import {
@@ -8134,6 +8134,25 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
     assert.equal(await ir.run(process.execPath, ['-e', 'process.exit(0)'], { label: 'проба', killAtMs: Date.now() + 20_000 }), 0, 'успел — код процесса');
   });
 }
+
+// ---------- вежливость к источникам ----------
+// Пауза к своему серверу на 127.0.0.1 снята (26.12.2026), и больше ни один тест через `throttle` не ждёт — поэтому саму паузу к SEC
+// и свою паузу ленты проверяет этот: без него снятая пауза дошла бы до боя, а SEC закрывает адрес на 10 минут.
+await okAsync('politeFetch: четыре запроса к SEC идут не чаще 140 мс, лента — не чаще 400 мс, к 127.0.0.1 — без паузы', async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => new Response('ok');
+  try {
+    const took = async (url, opt = {}) => {
+      const t0 = performance.now();
+      await Promise.all([1, 2, 3, 4].map(() => politeFetch(url, { as: 'text', ...opt })));
+      return performance.now() - t0;
+    };
+    assert.ok(await took('https://www.sec.gov/x') >= 3 * 140 - 10, 'SEC: пауза короче 140 мс');
+    assert.ok(await took('https://data.sec.gov/x', { intervalMs: 400 }) >= 3 * 400 - 10, 'лента: пауза короче 400 мс');
+    assert.ok(await took('https://example.test/x') >= 3 * 300 - 10, 'прочий хост: пауза короче 300 мс');
+    assert.ok(await took('http://127.0.0.1:9/x') < 800, 'свой сервер: ждать нечего');
+  } finally { globalThis.fetch = real; }
+});
 
 rmSync(TMP, { recursive: true, force: true });
 console.log(`Самотесты: ${passed} ok${process.exitCode ? ', ЕСТЬ ПАДЕНИЯ' : ''}`);
