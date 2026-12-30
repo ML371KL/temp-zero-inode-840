@@ -2,7 +2,7 @@
 // недели запуска; динамические ряды строятся «до сегодня» так, чтобы классификация не менялась.
 import { strict as assert } from 'node:assert';
 import { execFileSync, execFile } from 'node:child_process';
-import { rmSync, mkdirSync, readFileSync, writeFileSync, readdirSync, cpSync, existsSync } from 'node:fs';
+import { rmSync, mkdirSync, readFileSync, writeFileSync, readdirSync, cpSync, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -5601,6 +5601,187 @@ ok('датасеты: флажок 10b5-1 «true» и сноска о плане
   });
   await okAsync('B4: индекс есть, но шаг форм не удался и на последней попытке — список по ленте вместо «НЕ СОБРАНО»', async () => {
     feedListOk(await feedNight('.selftest-feed-b4b', (req, res) => { if (req.method === 'HEAD') { res.writeHead(200); res.end(); } else { res.writeHead(503); res.end('busy'); } }), 'шаг форм не удался');
+  });
+
+  // ---------- день без индекса SEC закрывает лента (30.12.2026: SEC не выложила индекс за 29.12) ----------
+  const { feedDay, FEED_DAY } = await import('./lib/feed.mjs');
+  const { prevSecDay: prevSec } = await import('./lib/intraday.mjs');
+  // Журнал дня, который лента видела целиком: подачи раз в час с 06:30, такты по 10 минут. forms — [{ acc, trades?, amend? }]
+  const feedIso = (d, hm) => new Date(nyToMs(`${d}T${hm}`)).toISOString();
+  const wholeDay = (d, forms = [{ acc: `${d}-X` }], { from = '06:00', until = '22:00:30' } = {}) => {
+    const t0 = nyToMs(`${d}T06:30`), n = Math.max(16, forms.length);
+    const list = [...forms, ...Array.from({ length: n - forms.length }, (_, i) => ({ acc: `${d}-F${i}` }))];
+    return [{ k: 'run', start: feedIso(d, from) },
+      ...list.flatMap((f, i) => { const t = new Date(t0 + i * 15.4 * 3600e3 / n).toISOString();
+        return [{ k: 'seen', acc: f.acc, cik: 1, ciks: [1, 2], form: '4', filed: d, t }, { k: 'form', acc: f.acc, filed: d, w: t, rev: PARSER_REV, end: true, trades: f.trades ?? [], amend: f.amend ?? [] }]; }),
+      { k: 'stat', t: feedIso(d, '21:55'), polls: 100, errors: 3, gaps: 0, dropped: 0 }, { k: 'stat', t: feedIso(d, until), polls: 106, errors: 3, gaps: 0, dropped: 0, end: true }];
+  };
+  const putFeed = (dir, d, recs) => { mkdirSync(dir, { recursive: true }); writeFileSync(feedFile(dir, d), recs.map(x => JSON.stringify(x)).join('\n') + '\n'); };
+
+  ok('лента, целый день: любое сомнение — день не целый; перезапуск, короткий сбой и подача, разобранная следующим утром, целости не мешают', () => {
+    const dir = join(ROOT, '.selftest-feedday'), D = '2026-12-29', N = '2026-12-30';
+    const why = (edit = x => x, upTo = D, next = null) => {
+      rmSync(dir, { recursive: true, force: true });
+      const j = wholeDay(D); putFeed(dir, D, edit(j) ?? j); if (next) putFeed(dir, N, next);
+      return feedDay(dir, D, PARSER_REV, upTo).why;
+    };
+    const stat = (hm, polls, errors, extra = {}) => ({ k: 'stat', t: feedIso(D, hm), polls, errors, gaps: 0, dropped: 0, ...extra });
+    const seenAt = (hm, acc, n, ms = 0) => ({ k: 'seen', acc, ciks: Array.from({ length: n }, (_, i) => i + 1), form: '4', filed: D, t: new Date(nyToMs(`${D}T${hm}`) + ms).toISOString() });
+    const formOf = acc => ({ k: 'form', acc, filed: D, rev: PARSER_REV, end: true, trades: [], amend: [] });
+    assert.equal(why(), null, 'обычный день');
+    assert.equal(feedDay(join(ROOT, '.selftest-нет'), D, PARSER_REV).why, 'сборщик не работал');
+    // начало и конец
+    assert.equal(why(j => { j[0].start = feedIso(D, '06:10'); }), null);
+    assert.match(why(j => { j[0].start = feedIso(D, '06:10:01'); }), /начал позже 06:10/);
+    assert.match(why(j => { j.at(-1).t = feedIso(D, '21:59:59'); }), /не доработал/, 'ручной прогон --once среди дня тоже пишет end');
+    assert.match(why(j => { delete j.at(-1).end; }), /не доработал/);
+    // разрыв — в любом запуске дня; счётчики stat начинаются с нуля после перезапуска
+    const restart = (gap, errs) => j => { j.splice(9, 0, stat('10:30', 400, 9, { gaps: gap }), { k: 'run', start: feedIso(D, '10:31') }); j.at(-2).errors = j.at(-1).errors = errs; };
+    assert.equal(why(restart(0, 2)), null, 'перезапуск среди дня');
+    assert.match(why(restart(1, 2)), /разрыв/);
+    // последние такты: ошибка в последнем отрезке — последний опрос мог не удаться; stat, записанный тем же тактом, что и конец, — не отрезок
+    assert.match(why(j => { j.at(-1).errors = 4; }), /сбой опроса/);
+    assert.match(why(j => { j.at(-1).errors = 4; j.splice(-1, 0, stat('22:00:29', 106, 4)); }), /сбой опроса/);
+    assert.match(why(j => { j.splice(-2, 1, stat('21:50', 900, 1), { k: 'run', start: feedIso(D, '21:55') }); j.at(-1).errors = 1; }), /сбой опроса/, 'запуск короче десяти минут: счёт с нуля, а не с прежнего запуска');
+    // замечена и не разобрана; дата подачи неизвестна; разобрана следующим утром; оборвана или другой ревизии
+    assert.match(why(j => { j.splice(5, 0, seenAt('08:00', 'U', 2)); }), /не разобрано подач: 1/);
+    assert.match(why(j => { j.splice(5, 0, { ...seenAt('08:00', 'U', 2), filed: null }); }), /не разобрано подач: 1/);
+    assert.match(why(j => { j.splice(5, 0, seenAt('08:00', 'U', 2)); }, D, [formOf('U')]), /не разобрано/, 'день сам по себе — без завтрашнего журнала');
+    assert.equal(why(j => { j.splice(5, 0, seenAt('08:00', 'U', 2)); }, N, [formOf('U')]), null, 'добор на следующий вечер видит и утренний разбор');
+    assert.match(why(j => { j.find(x => x.k === 'form').rev = PARSER_REV - 1; }), /другой ревизией/);
+    assert.match(why(j => { j.find(x => x.k === 'form').end = false; }), /другой ревизией/);
+    // страница почти целиком новая: 80 записей за один приём; две страницы по 45 — не одна
+    const burst = (n, gap = 0) => j => { j.splice(-2, 0, ...Array.from({ length: n }, (_, i) => [seenAt('21:54', 'P' + i, 5, i * 2 + (i >= n / 2 ? gap : 0)), formOf('P' + i)]).flat()); };
+    assert.equal(FEED_DAY.pageMax, 80);
+    assert.equal(why(burst(15)), null); assert.match(why(burst(16)), /страница ленты/); assert.equal(why(burst(18, 400)), null);
+    // тишина: в начале, в середине, в конце
+    const cut = (a, b) => j => j.filter(x => !(x.k === 'seen' || x.k === 'form') || (x.t ?? x.w) < feedIso(D, a) || (x.t ?? x.w) > feedIso(D, b));
+    assert.match(why(cut('06:00', '08:10')), /мин без новых подач/); assert.match(why(cut('12:00', '14:10')), /мин без новых подач/); assert.match(why(cut('19:50', '22:00')), /мин без новых подач/);
+    // ни одной подачи при исправном сборщике: SEC закрыта
+    assert.equal(why(j => j.filter(x => x.k !== 'seen' && x.k !== 'form')), null); assert.equal(feedDay(dir, D, PARSER_REV).forms.size, 0);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Состояние копии данных для добора: шард с подачей A-1 и state/live.json
+  const gapRow = (acc, d, extra = {}) => ({ acc, form: '4', code: 'P', tdate: d, fdate: d, sec: 'Common Stock', sh: 1000, px: 20, val: 20000, t: 'AAA', cik: 555000, owners: [], ...extra });
+  const gapData = (work, live) => {
+    const data = join(work, 'repo'), feedDir = join(work, 'feed');
+    rmSync(work, { recursive: true, force: true }); mkdirSync(feedDir, { recursive: true });
+    writeJsonGz(join(data, 'trades', 'live.json.gz'), { v: SHARD_VERSION, trades: [gapRow('A-1', '2026-12-28')], amend: [] });
+    writeJson(join(data, 'state', 'live.json'), live);
+    return { data, feedDir, live: () => readJson(join(data, 'state', 'live.json')), accs: () => readJsonGz(join(data, 'trades', 'live.json.gz')).trades.map(r => r.acc).sort() };
+  };
+  const doneCov = { status: 'complete', indexed: 5, collected: 5, pending: 0 }, holeCov = { status: 'holiday', error: 'индекса нет, а SEC по календарю работала' };
+
+  ok('лента вместо индекса за сегодня: целый день закрывается (lastDay, complete), не целый — как раньше, «индекс не вышел»', () => {
+    const work = join(ROOT, '.selftest-feedclose'), D = '2026-12-29';
+    for (const whole of [true, false]) {
+      const o = gapData(work, { lastDay: '2026-12-28', coverage: { '2026-12-28': doneCov } }), j = wholeDay(D, [{ acc: 'B-1', trades: [gapRow('B-1', D)] }]);
+      putFeed(o.feedDir, D, whole ? j : j.slice(0, -1));
+      const info = mb.feedFallback(o, D), s = o.live();
+      assert.deepEqual([s.lastDay, s.coverage[D].status, s.coverage[D].source, s.coverage[D].indexed, s.coverage[D].collected], whole ? [D, 'complete', 'feed', 0, 16] : ['2026-12-28', 'not-published', 'feed', 0, 16]);
+      assert.equal(info.why, whole ? undefined : 'сборщик не доработал до 22:00');
+      assert.deepEqual(o.accs(), ['A-1', 'B-1']);
+    }
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  ok('прошлый день без индекса SEC добирается из ленты: «праздник» с ошибкой и непройденный день; дни с индексом, праздники и закрытая SEC не трогаются', () => {
+    const work = join(ROOT, '.selftest-feedgap'), day = '2027-01-04';                            // понедельник; 01.01 — праздник, 02–03.01 — выходные
+    const f = (acc, d, extra) => ({ acc, trades: [gapRow(acc, d, extra)] });
+    // 31.12 не пройден вовсе, 30.12 — «праздник» с ошибкой, лента обоих дней целая; 29.12 — по индексу
+    let o = gapData(work, { from: '2026-10-01', lastDay: '2026-12-30', coverage: { '2026-12-28': doneCov, '2026-12-29': doneCov, '2026-12-30': holeCov } });
+    putFeed(o.feedDir, '2026-12-29', wholeDay('2026-12-29', [f('IDX', '2026-12-29')]));
+    putFeed(o.feedDir, '2026-12-30', wholeDay('2026-12-30', [f('G30', '2026-12-30'), { acc: 'AM', trades: [gapRow('AM', '2026-12-30', { form: '4/A', orig: '2026-12-28' })], amend: [{ acc: 'AM', orig: '2026-12-28' }] }]));
+    // замечена вечером 30.12, разобрана утром 31.12: форма — в журнале следующего дня
+    const next = wholeDay('2026-12-31', [f('G31', '2026-12-31')]), late = wholeDay('2026-12-30', [f('NX', '2026-12-30')]).slice(1, 3);
+    putFeed(o.feedDir, '2026-12-30', [...readFileSync(feedFile(o.feedDir, '2026-12-30'), 'utf8').trim().split('\n').map(x => JSON.parse(x)), { ...late[0], t: feedIso('2026-12-30', '21:59') }]);
+    putFeed(o.feedDir, '2026-12-31', [next[0], late[1], ...next.slice(1)]);
+    const said = [];
+    const g = mb.feedFillGaps(o, day, x => said.push(x)), s = o.live();
+    assert.deepEqual(g, [{ day: '2026-12-31', forms: 16, rows: 1, why: null }, { day: '2026-12-30', forms: 17, rows: 3, why: null }]);
+    assert.deepEqual(o.accs(), ['A-1', 'AM', 'G30', 'G31', 'NX'], 'день с индексом (29.12) из ленты не добирается');
+    assert.deepEqual(readJsonGz(join(o.data, 'trades', 'live.json.gz')).amend, [{ acc: 'AM', orig: '2026-12-28' }]);
+    for (const d of ['2026-12-30', '2026-12-31']) assert.deepEqual({ ...s.coverage[d], at: 'x' }, { status: 'complete', indexed: 0, collected: d === '2026-12-30' ? 17 : 16, pending: 0, at: 'x', source: 'feed' });
+    assert.equal(s.lastDay, '2026-12-30', 'lastDay добор не двигает'); assert.ok(!('2027-01-01' in s.coverage)); assert.ok(!said.some(x => /ВНИМАНИЕ/.test(x)));
+    assert.deepEqual(mb.feedFillGaps(o, day), [], 'повтор ничего не меняет');
+
+    // лента не целая или её нет — берётся, что есть, но не молча
+    o = gapData(work, { lastDay: '2026-12-31', coverage: { '2026-12-29': doneCov, '2026-12-30': { status: 'partial', error: 'HTTP 503' }, '2026-12-31': { status: 'complete', indexed: 0, collected: 0, error: 'индекс JSON без единой формы 4' } } });
+    putFeed(o.feedDir, '2026-12-30', [...wholeDay('2026-12-30', [f('G30', '2026-12-30')]).slice(0, -1), { k: 'seen', acc: 'U', form: '4', filed: '2026-12-30', t: feedIso('2026-12-30', '21:58') }]);
+    said.length = 0;
+    const bad = mb.feedFillGaps(o, day, x => said.push(x)), sb = o.live().coverage;
+    assert.deepEqual(bad, [{ day: '2026-12-31', forms: 0, rows: 0, why: 'сборщик не работал' }, { day: '2026-12-30', forms: 16, rows: 1, why: 'сборщик не доработал до 22:00' }]);
+    assert.deepEqual([sb['2026-12-30'].status, sb['2026-12-30'].pending, sb['2026-12-31'].status], ['partial', 1, 'partial']); assert.match(sb['2026-12-30'].error, /не видела: сборщик не доработал/);
+    assert.equal(said.filter(x => /^ВНИМАНИЕ/.test(x)).length, 2); assert.deepEqual(o.accs(), ['A-1', 'G30']);
+
+    // обычная ночь, внеплановое закрытие SEC (сборщик работал, подач нет) и день раньше окна живого контура — файлы не тронуты
+    for (const [name, live, put] of [
+      ['обычная ночь', { lastDay: '2027-01-04', coverage: Object.fromEntries(['2026-12-24', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01'].map(d => [d, d === '2026-12-24' || d === '2027-01-01' ? { status: 'holiday' } : doneCov])) }, null],
+      ['SEC закрыта', { lastDay: '2027-01-04', coverage: { '2026-12-29': doneCov, '2026-12-30': doneCov, '2026-12-31': holeCov } }, wholeDay('2026-12-31').filter(x => x.k !== 'seen' && x.k !== 'form')],
+      ['раньше окна', { from: '2027-01-01', lastDay: '2027-01-04', coverage: { '2026-12-31': holeCov } }, wholeDay('2026-12-31', [f('OLD', '2026-12-31')])],
+      ['состояние без покрытия', { lastDay: '2027-01-04' }, wholeDay('2026-12-31', [f('OLD', '2026-12-31')])],
+    ]) {
+      o = gapData(work, live); if (put) putFeed(o.feedDir, '2026-12-31', put);
+      const files = () => ['state/live.json', 'trades/live.json.gz'].map(p => [statSync(join(o.data, p)).mtimeMs, readFileSync(join(o.data, p)).toString('base64')]), was = files();
+      assert.deepEqual(mb.feedFillGaps(o, day), [], name); assert.deepEqual(files(), was, name);
+    }
+    // не дальше GAP_DAYS рабочих дней SEC
+    o = gapData(work, { lastDay: '2027-01-04', coverage: Object.fromEntries(['2026-12-21', '2026-12-22', '2026-12-23', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31'].map(d => [d, holeCov])) });
+    assert.deepEqual(mb.feedFillGaps(o, day, () => {}).map(x => x.day), ['2026-12-31', '2026-12-30', '2026-12-29', '2026-12-28', '2026-12-23']);
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  await okAsync('сборка на VPS: индекс дня вышел, а за прошлый рабочий день — нет: список видит прошлую покупку; лента целая — код 0, не целая — тревога и пометка в coverage.feed', async () => {
+    const G = prevSec(recentF);
+    // Формы самого дня уже разобраны по индексу (--no-live): сценарий не зависит от того, на какой день недели пришёлся recentF
+    const night = whole => feedNight('.selftest-gap-main', (req, res) => { res.writeHead(403, { 'Content-Type': 'application/xml' }); res.end('<Error><Code>AccessDenied</Code></Error>'); }, async (args, env) => {
+      const val = n => args[args.indexOf(n) + 1], data = val('--data'), feedDir = val('--feed-dir');
+      writeJson(join(data, 'state', 'live.json'), { lastDay: recentF, coverage: { [prevSec(G)]: doneCov, [G]: holeCov, [recentF]: { ...doneCov, indexed: 1, collected: 1 } } });
+      const shard = readJsonGz(join(data, 'trades', 'live.json.gz')), l1 = readFileSync(feedFile(feedDir, recentF), 'utf8').trim().split('\n').map(x => JSON.parse(x));
+      shard.trades = shard.trades.filter(r => !(r.cik === 222 && r.fdate > addDaysIso(G, -20) && r.fdate < recentF)).concat(l1[1].trades); writeJsonGz(join(data, 'trades', 'live.json.gz'), shard);
+      const buy = { ...l1[1].trades.find(r => r.code === 'P'), acc: 'GAP-1', fdate: G, tdate: prevSec(G), px: livaAt(prevSec(G)) };
+      const j = wholeDay(G, [{ acc: 'GAP-1', trades: [buy] }]);
+      if (whole === null) mkdirSync(feedFile(feedDir, G)); else putFeed(feedDir, G, whole ? j : j.slice(0, -1));      // null — журнал не читается
+      return morningMain([...args, '--no-index-check', '--no-live'], env);
+    });
+    for (const whole of [true, false]) {
+      const real = console.log, said = []; console.log = (...a) => { said.push(a.join(' ')); };
+      let r; try { r = await night(whole); } finally { console.log = real; }
+      assert.equal(said.some(x => x.includes(`СОБРАНО С ДЫРОЙ`) && x.includes(G)), !whole);
+      assert.equal(r.code, whole ? 0 : 1); assert.equal(r.puts.length, 1);
+      const m = r.puts[0], row = m.days.find(d => d.date === recentF).rows.find(x => x.t === 'LIVA');
+      assert.deepEqual([m.source, m.listFor, m.coverage.status], ['index', recentF, 'complete'], 'сам список — по индексу и полный');
+      assert.equal(row.prev, Math.round((Date.parse(recentF) - Date.parse(G)) / 864e5), 'повтор виден: прошлая покупка — в день без индекса');
+      assert.deepEqual(m.coverage.feed.gaps.map(x => [x.day, x.rows, x.why]), [[G, 1, whole ? null : 'сборщик не доработал до 22:00']]);
+      assert.equal(m.coverage.feed.seen, 1, 'сверка с лентой за сам день остаётся');
+    }
+    const broken = await night(null);
+    assert.equal(broken.code, 1, 'сбой добора — не молча'); assert.equal(broken.puts.length, 1, 'список всё равно доставлен'); assert.match(broken.puts[0].coverage.feed.gaps[0].why, /EISDIR/);
+  });
+
+  await okAsync('контур B: день без индекса SEC — формы из ленты; сам нужный день лента видела не целиком — справочник не годен', async () => {
+    const ir2 = await import('./vps/intraday-ref.mjs');
+    const work = join(ROOT, '.selftest-gapref'), need = '2026-12-31', forDay = '2027-01-04';
+    const mk = (whole, live = { lastDay: '2027-01-03', coverage: { '2026-12-29': doneCov, '2026-12-30': doneCov, [need]: holeCov } }) => {
+      const o = gapData(work, live), j = wholeDay(need, [{ acc: 'R-1', trades: [gapRow('R-1', need)] }]);
+      putFeed(o.feedDir, need, whole ? j : j.slice(0, -1)); return o;
+    };
+    let o = mk(true);
+    assert.equal(ir2.gapForms(o, need, forDay, '2027-01-03'), '2027-01-03'); assert.deepEqual(o.accs(), ['A-1', 'R-1']); assert.equal(o.live().lastDay, '2027-01-03');
+    o = mk(false);
+    assert.equal(ir2.gapForms(o, need, forDay, '2027-01-03'), '2026-12-30'); assert.equal(o.live().lastDay, '2026-12-30', 'по lastDay справочник пишет formsThrough — процесс сигналов выключит день');
+    o = mk(true, { lastDay: '2026-12-30', coverage: { '2026-12-30': doneCov } });
+    assert.equal(ir2.gapForms(o, need, forDay, '2026-12-30'), '2026-12-30'); assert.deepEqual(o.accs(), ['A-1'], 'нужный день не разобран — решает freshForms, как раньше');
+    // более ранний день не целый — справочник остаётся годным, как и до правки, но формы, что есть, в нём
+    o = mk(false, { lastDay: '2027-01-04', coverage: { '2026-12-30': doneCov, [need]: holeCov, '2027-01-04': doneCov } });
+    assert.equal(ir2.gapForms(o, '2027-01-04', '2027-01-05', '2027-01-04'), '2027-01-04'); assert.deepEqual(o.accs(), ['A-1', 'R-1']);
+    // шаг справочника зовёт добор: без журнала ленты нужного дня попытка не проходит
+    o = mk(true); rmSync(feedFile(o.feedDir, need));
+    const r = await ir2.attempt({ ...ir2.parseArgs(['--state', work, '--data', o.data, '--no-sync', '--no-forms-from', '--feed-dir', o.feedDir], {}) }, { asOf: need, forDay }, { stage: {}, lastChance: false });
+    assert.equal(r.ok, false); assert.match(r.why, /формы разобраны по 2026-12-30, а нужны по 2026-12-31/);
+    assert.equal(ir2.parseArgs([], {}).feedDir, '/var/lib/insider840-feed'); assert.equal(ir2.parseArgs([], { FEED_DIR: '/x' }).feedDir, '/x');
+    rmSync(work, { recursive: true, force: true });
   });
 
   // ---------- B3: минимумы дня на сервере ----------
