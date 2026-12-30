@@ -2451,7 +2451,8 @@ ok('плашка EDGAR: календарь страницы — тот же мо
   assert.match(app, /let bar = \$\('\.stale-bar'\);\n\s*if \(!bar\) \{[^\n]*prepend\(bar\)/, 'плашка рисуется и не двоится');
   assert.equal(app.match(/note\.text/g).length, app.match(/esc\(note\.text\)/g).length, 'текст плашки — только через esc');
   assert.match(app, /addEventListener\('ir-list', e => checkStale\(e\.detail\)\)/);
-  assert.match(readFileSync(join(ROOT, 'web', 'today.js'), 'utf8'), /new CustomEvent\('ir-list', \{ detail: \{ listFor: best\.listFor, source: best\.source \} \}\)/);
+  assert.match(app, /\n  checkStale\(\);\n  route\(\);/, 'плашка считается при загрузке, до списка');
+  assert.match(readFileSync(join(ROOT, 'web', 'today.js'), 'utf8'), /dispatchEvent\(new CustomEvent\('ir-list', \{ detail: \{ listFor: best\.listFor, source: best\.source \} \}\)\);/);
 });
 ok('сборка на VPS: D0 списка обязан быть днём подачи, если биржа торговала; без бара SPY за D — повтор, на последней попытке идём с предупреждением', () => {
   assert.deepEqual(d0Verdict({ d0: '2026-11-04' }, '2026-11-04'), { ok: true });

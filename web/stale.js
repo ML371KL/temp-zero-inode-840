@@ -51,7 +51,7 @@ export function staleState(lastDay, nowMs) {
 // 22:00 по Нью-Йорку того дня, когда индексу пора выйти, и не давнее 26 часов: в выходные сборка одна в сутки. И только за один
 // день: на вторые сутки сборщик закрывает день без индекса как holiday с error и спрашивает следующий, поэтому два дня подряд —
 // это уже сбой или новый адрес файлов SEC (так было 07–08.12.2026), и надпись обязана быть красной.
-const SEC_HOUR = 22, CHECK_MAX_MS = 26 * 36e5, HOLE_DAYS = 14;
+const SEC_HOUR = 22, CHECK_MAX_MS = 26 * 36e5, HOLE_DAYS = 40;
 const NYM = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 const ny = ms => { const p = Object.fromEntries(NYM.formatToParts(new Date(ms)).map(x => [x.type, x.value])); return { day: `${p.year}-${p.month}-${p.day}`, hm: `${p.hour}:${p.minute}`, h: Number(p.hour) }; };
 const when = ms => { const t = ny(ms); return `${fmtDateLong(t.day)} в ${t.hm} по Нью-Йорку`; };
