@@ -26,7 +26,8 @@
 //      без бара D0, переспрашиваются каждые --interval секунд до сборки    если строки дня изменились, отправляется заново. Не с --once,
 //      GitHub (GITHUB_BUILD_UTC), не позже --until                        --dry-run, --no-d0-wait и не когда письма идут с сервера
 //  Лента на весь день (feed-collector.mjs, отдельный юнит): после шага 3 индекс сверяется с лентой — подачи, которые лента видела, а индекс нет,
-//  добавляются в список (coverage.feed); нет индекса до последней попытки — список по ленте с пометкой source: "feed" и ошибкой выхода (тревога).
+//  добавляются в список (coverage.feed); нет индекса до последней попытки — список по ленте с пометкой source: "feed" и ошибкой выхода (тревога);
+//  нет индекса за прошлые рабочие дни SEC — их формы тоже из ленты (feedFillGaps, coverage.feed.gaps).
 // В ветку data VPS ничего не пишет. Код берётся из клона репозитория (обновляет только install.sh).
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -35,7 +36,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readJson, writeJson, readJsonGz, writeJsonGz, addDaysIso, SEC_UA } from '../lib/util.mjs';
 import { fetchDayIndex, dayIndexUrls, uniqueFilings, edgarBase, SHARD_VERSION, PARSER_REV } from '../lib/edgar.mjs';
 import { fullIndexUrl } from '../lib/fpi.mjs';
-import { FEED, loadFeed, reconcile, mergeFeedRows, feedFormUsable, feedFormStale } from '../lib/feed.mjs';
+import { FEED, loadFeed, reconcile, mergeFeedRows, feedFormUsable, feedFormStale, feedDay } from '../lib/feed.mjs';
 import { coverageEntry } from '../lib/livecal.mjs';
 import { nyWall, nyToMs } from '../lib/nytime.mjs';
 import { isSecClosed, isMarketClosed } from '../lib/calendar.mjs';
@@ -45,7 +46,7 @@ import { readPriceCache } from '../lib/prices.mjs';
 import { BOT_SPLIT_FILE, attachBotSplitFile } from '../lib/botsplit.mjs';
 import { D0FILL, benchLack, couldList, fillD0FromTiingo, d0FillNote, fillD0FromQuotes, quoteFillNote, quoteVsBar, applyD0Lows } from '../lib/d0fill.mjs';
 import { MASSIVE, massiveListKey, massiveSource, massiveFill, massiveNote } from '../lib/massive.mjs';
-import { prevMarketDay } from '../lib/intraday.mjs';
+import { prevMarketDay, prevSecDay } from '../lib/intraday.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -228,20 +229,43 @@ export async function reconcileStage(opts, day, { fetchIndex = fetchDayIndex } =
   log(`лента: видела ${r.seen} подач, разобрала ${r.parsed}; индекс ${r.indexed}; нет в индексе ${r.extra.length}; индексных, которых лента не видела, ${r.missing}`);
   return info;
 }
-// Индекса нет: весь список из ленты. Покрытие дня — «индекс не вышел» с числом разобранных подач; пометка source: feed идёт в morning.json.
-export function feedFallback(opts, day) {
+// Индекса нет: весь список из ленты; пометка source: feed идёт в morning.json. Лента видела день целиком (feedDay) — формы дня разобраны: покрытие
+// complete и lastDay, по ним справочник контура B берёт день из этой копии. Нет — покрытие «индекс не вышел», контур B назавтра молчит.
+// То же, если в прошлых днях без индекса (gaps) лента видела не всё: lastDay перешагнул бы известную дыру.
+export function feedFallback(opts, day, gaps = []) {
   const feed = loadFeed(opts.feedDir, day);
   const accs = [...feed.forms.values()].filter(f => f.filed === day).map(f => f.acc);
   const shard = readShard(opts);
   const merged = mergeFeedRows(shard, feed.forms, accs);
   writeJsonGz(dataShard(opts), shard);
-  const r = reconcile(feed, new Set(), day);
-  const info = { seen: r.seen, parsed: r.parsed, indexed: 0, extra: r.parsed, extraAcc: [], missing: 0, unparsed: r.unparsed.length, merged, from: FEED.from, source: 'feed', at: new Date().toISOString() };
+  const r = reconcile(feed, new Set(), day), hole = gaps.find(g => g.why);
+  const why = feedDay(opts.feedDir, day, PARSER_REV).why ?? (hole ? `дыра в прошлых днях — ${hole.day}: ${hole.why}` : null);
+  const info = { ...(why ? { why } : {}), seen: r.seen, parsed: r.parsed, indexed: 0, extra: r.parsed, extraAcc: [], missing: 0, unparsed: r.unparsed.length, merged, from: FEED.from, source: 'feed', at: new Date().toISOString() };
   writeFeedState(opts, day, info);
   const lp = join(opts.data, 'state', 'live.json'), live = readJson(lp, {});
-  writeJson(lp, { ...live, coverage: { ...(live.coverage ?? {}), [day]: { status: 'not-published', indexed: 0, collected: r.parsed, pending: r.unparsed.length, at: info.at, source: 'feed' } } }, true);
-  log(`список по ленте: подач ${r.parsed}, строк добавлено ${merged}, не скачано ${r.unparsed.length}`);
+  writeJson(lp, { ...live, ...(why ? {} : { lastDay: day }), coverage: { ...(live.coverage ?? {}), [day]: { status: why ? 'not-published' : 'complete', indexed: 0, collected: r.parsed, pending: r.unparsed.length, at: info.at, source: 'feed' } } }, true);
+  log(`список по ленте: подач ${r.parsed}, строк добавлено ${merged}, не скачано ${r.unparsed.length}; ${why ? `день не закрыт: ${why}` : 'лента видела день целиком — формы дня разобраны'}`);
   return info;
+}
+// Прошлые рабочие дни SEC (до GAP_DAYS перед day), за которые индекса так и нет: live.mjs помечает такой день «праздником» с ошибкой, и список
+// вышел бы без его форм — повторы покупок и поправки 4/A выглядели бы новыми. Формы — из журнала ленты. Индекс главнее: день с индексом
+// (indexed > 0) не трогается, а запись живёт до следующей загрузки ветки data. День раньше окна живого контура (from) — в квартальном датасете.
+// Лента видела день не целиком — берётся, что есть, день partial с причиной. -> [{ day, forms, rows, why }]
+export const GAP_DAYS = 5;
+export function feedFillGaps(opts, day, say = log) {
+  const lp = join(opts.data, 'state', 'live.json'), live = readJson(lp, {}), cov = live.coverage ?? {}, gaps = [];
+  let shard = null;
+  for (let d = prevSecDay(day), k = 0; k < GAP_DAYS && d >= (live.from ?? ''); d = prevSecDay(d), k++) {
+    if (cov[d] ? cov[d].indexed > 0 || cov[d].source === 'feed' : !(d > live.lastDay)) continue;
+    const { forms, unparsed, why } = feedDay(opts.feedDir, d, PARSER_REV, day);
+    if (!forms.size && !why) { say(`${d}: индекса SEC нет, и в ленте за весь день ни одной подачи — SEC была закрыта`); continue; }
+    const rows = mergeFeedRows(shard ??= readShard(opts), forms, forms.keys());
+    cov[d] = { status: why ? 'partial' : 'complete', indexed: 0, collected: forms.size, pending: unparsed, at: new Date().toISOString(), source: 'feed', ...(why ? { error: `индекса SEC нет, лента день целиком не видела: ${why}` } : {}) };
+    gaps.push({ day: d, forms: forms.size, rows, why });
+    say(`${why ? 'ВНИМАНИЕ: ' : ''}${d}: индекса SEC нет — из журнала ленты подач ${forms.size}, строк добавлено ${rows}${why ? `; лента день целиком не видела: ${why}` : ''}`);
+  }
+  if (gaps.length) { writeJsonGz(dataShard(opts), shard); writeJson(lp, { ...live, coverage: cov }, true); }
+  return gaps;
 }
 
 // Сколько подач дня лежит разобранными в журнале ленты
@@ -467,10 +491,13 @@ export async function attempt(opts, day, ctx) {
   }
   // Лента на весь день: сверка с индексом (подачи, которых нет в индексе, добавляются) или, без индекса, весь список из ленты
   if (!st.feed && !opts.noFeed) {
+    try { ctx.gaps = feedFillGaps(opts, day); }
+    catch (e) { ctx.gaps = [{ day: 'прошлые дни', why: e.message }]; log('добор прошлых дней из ленты не удался:', e.message); }
     try {
-      const info = ctx.source === 'feed' ? feedFallback(opts, day) : await reconcileStage(opts, day);
+      const info = ctx.source === 'feed' ? feedFallback(opts, day, ctx.gaps) : await reconcileStage(opts, day);
       if (info) ctx.feedInfo = info;
     } catch (e) { log('лента на весь день: сверка не удалась (не критично):', e.message); }
+    if (ctx.gaps.length) writeFeedState(opts, day, { ...ctx.feedInfo, gaps: ctx.gaps });      // в morning.json — coverage.feed.gaps
     st.feed = true;
   }
 
@@ -838,8 +865,11 @@ export async function main(argv = process.argv.slice(2), env = process.env, deps
         // сбой шага запасного бара в круге дозапроса без повторной отправки — отметка «собрано» тоже должна его знать
         if (ctx.d0FallbackError) writeDone();
       }
+      const holes = (ctx.gaps ?? []).filter(g => g.why);
+      if (holes.length) log(`СОБРАНО С ДЫРОЙ: индекса SEC нет, а лента видела не всё — ${holes.map(g => `${g.day} (${g.why})`).join(', ')}; повторы покупок и поправки 4/A могли выйти новыми`);
       // Список по ленте доставлен, но индекс не вышел — это тоже тревога (dash-alert): сторожу и владельцу нужно знать, что не так с EDGAR
       if (ctx.source === 'feed') { log(`СОБРАНО ПО ЛЕНТЕ: ${ctx.feedWhy ?? 'индекс EDGAR за день не получен'} — список мог выйти неполным`); return 1; }
+      if (holes.length) return 1;
       log('готово');
       return 0;
     }

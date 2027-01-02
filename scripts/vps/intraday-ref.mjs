@@ -2,7 +2,7 @@
 // утреннего списка (morning-build.mjs, 22:03 ET) не зависит и её каталог не трогает.
 //
 //   node scripts/vps/intraday-ref.mjs [--state /var/lib/insider840-signals] [--max-min 90] [--interval 300] [--once] [--force]
-//        [--no-sync] [--no-bars] [--data DIR] [--now ISO] [--min-tickers 300] [--forms-from DIR] [--no-forms-from]
+//        [--no-sync] [--no-bars] [--data DIR] [--now ISO] [--min-tickers 300] [--forms-from DIR] [--no-forms-from] [--feed-dir DIR]
 //
 // Что делает (попытки каждые --interval секунд, не дольше --max-min минут; завершённые шаги не повторяются):
 //   1. asOf — последний торговый день с закрытым баром, день сигнала — следующий торговый день. Годный справочник на этот день
@@ -14,7 +14,7 @@
 //      последний рабочий день SEC перед днём сигнала (state/live.json, lastDay): по ним поправки 4/A и синхронные подачи дня
 //      сигнала находят исходные строки. Ветку data пишет только прогон GitHub; если он опоздал, живой шард и его состояние берутся
 //      из копии ночной сборки списка на этом же сервере (--forms-from, по умолчанию /var/lib/insider840-morning/repo: она разбирает
-//      формы дня сама в 22:03). Свежих форм нет нигде — повтор; на последней попытке справочник собирается как есть, и процесс
+//      формы дня сама в 22:03). Прошлый день, за который SEC не выложила индекс, добирается из журнала ленты (--feed-dir). Свежих форм нет нигде — повтор; на последней попытке справочник собирается как есть, и процесс
 //      сигналов выключит день (off, stale_forms).
 //   3. вселенная: бумаги справочника SEC на биржах с кэшем цен, оборотом от $20 млн и ценой от $4 на последнем баре кэша
 //      (запас к порогам сигнала $30 млн и $5), плюс SPY и IWM.
@@ -46,6 +46,7 @@ import { OPENS_BENCH } from '../lib/opens.mjs';
 import { SIGNAL, refDays, refProblem, prevSecDay, prevMarketDay } from '../lib/intraday.mjs';
 import { d0BarFromQuote, fillD0FromQuotes, quoteFillNote, applyD0Lows } from '../lib/d0fill.mjs';
 import { MASSIVE, massiveSource, massiveFill, massiveNote } from '../lib/massive.mjs';
+import { feedFillGaps } from './morning-build.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -87,6 +88,7 @@ export function parseArgs(argv, env = process.env) {
     once: flag('--once'), force: flag('--force'), noSync: flag('--no-sync'), noBars: flag('--no-bars'),
     now: val('--now', null), minTickers: Number(val('--min-tickers', String(REF.minTickers))),
     formsFrom: flag('--no-forms-from') ? null : resolve(val('--forms-from', join(env.MORNING_STATE || '/var/lib/insider840-morning', 'repo'))),
+    feedDir: resolve(val('--feed-dir', env.FEED_DIR || '/var/lib/insider840-feed')),
     repoUrl: env.DATA_REPO_URL || 'https://github.com/ML371KL/temp-zero-inode-840.git',
     workerUrl: (env.PAPER_URL || 'https://radar840-quotes.financehub.workers.dev').replace(/\/$/, ''),
     token: env.PAPER_TOKEN || '',
@@ -214,6 +216,19 @@ export function freshForms(opts, need) {
   }
   return last;
 }
+// Дни без индекса SEC, которых в ветке data нет («праздник» с ошибкой), — из журнала ленты, как у списка. Индекса нет и за сам день
+// need, а его или прошлый день без индекса лента видела не целиком, либо добор не удался (журнал не читается) — формы считаются разобранными до
+// need: день сигнала выключится (stale_forms), как и в ночь без индекса. Возвращает день, как freshForms.
+export function gapForms(opts, need, forDay, last) {
+  if (!(last >= need)) return last;
+  try {
+    const gaps = feedFillGaps(opts, forDay, log);
+    if (!gaps.some(g => g.day === need) || !gaps.some(g => g.why)) return last;
+  } catch (e) { log(`ВНИМАНИЕ: добор прошлых дней из ленты не удался: ${e.message}`); }     // обычной ночью журналы не читаются: сбой — значит, дыра есть
+  const lp = join(opts.data, 'state', 'live.json'), back = addDaysIso(need, -1);
+  writeJson(lp, { ...readJson(lp, {}), lastDay: back }, true);
+  return back;
+}
 // Рано собирать: формы, которые обязан нести справочник на день сигнала (по prevSecDay — последний рабочий день SEC перед ним), ещё
 // не полны — их день не наступил или его индекс не вышел. Так бывает только накануне Страстной пятницы (биржа закрыта, SEC работает):
 // в чт 23:52 и пт 07:00 день сигнала — понедельник, а формы нужны по пятницу. До 27.11.2026 шаг в эти два запуска собирал справочник
@@ -243,7 +258,7 @@ export async function attempt(opts, days, ctx, { fetchBarsImpl = fetchBars, nowM
     st.sync = true;
   }
   if (!st.forms) {
-    const need = prevSecDay(forDay), last = freshForms(opts, need);
+    const need = prevSecDay(forDay), last = gapForms(opts, need, forDay, freshForms(opts, need));
     if (!(last >= need)) {
       const why = `формы разобраны по ${last ?? '—'}, а нужны по ${need}: ночной прогон данных ещё не вышел`;
       // до последней попытки ждём свежий снимок ветки data (она скачивается заново); на последней собираем как есть — день будет выключен

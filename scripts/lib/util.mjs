@@ -23,6 +23,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function throttle(url, intervalMs = null) {
   const host = new URL(url).host;
+  if (/^(127\.0\.0\.1|localhost)(:|$)/.test(host)) return;      // свой же тестовый сервер; на бою таких адресов здесь нет
   // intervalMs — свой минимум между запросами к хосту (лента на весь день держится не чаще 2,5 запроса в секунду к SEC)
   const interval = Math.max(intervalMs ?? 0, HOST_INTERVAL_MS[host] ?? 300);
   const st = hostState.get(host) ?? { nextAt: 0 };
